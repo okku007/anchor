@@ -18,16 +18,22 @@ func printDevices() {
         let rates = device.availableSampleRates
             .map { String(format: "%.0f", $0) }
             .joined(separator: ", ")
+        // A property the HAL refused to answer is defaulted to 0 in the
+        // model, which would otherwise be indistinguishable from a genuine
+        // zero reading — mark it explicitly instead of printing the default.
+        func frames(_ value: UInt32, _ name: String) -> String {
+            device.unreadableProperties.contains(name) ? "(unreadable)" : "\(value) frames"
+        }
         print("""
         \(device.name)
           uid:        \(device.uid)
           channels:   in \(device.inputChannels), out \(device.outputChannels)
           rate:       \(String(format: "%.0f", device.nominalSampleRate)) Hz
           available:  [\(rates)]
-          latency:    \(device.latencyFrames) frames (output scope)
-          safety:     \(device.safetyOffsetFrames) frames
-          stream:     \(device.streamLatencyFrames) frames
-          buffer:     \(device.bufferFrameSize) frames
+          latency:    \(frames(device.latencyFrames, "latency")) (output scope)
+          safety:     \(frames(device.safetyOffsetFrames, "safety"))
+          stream:     \(frames(device.streamLatencyFrames, "stream"))
+          buffer:     \(frames(device.bufferFrameSize, "buffer"))
           hfp check:  \(checkHFP(device))
 
         """)

@@ -15,12 +15,19 @@ public struct AudioDeviceInfo {
     public let safetyOffsetFrames: UInt32
     public let streamLatencyFrames: UInt32
     public let bufferFrameSize: UInt32
+    /// Names of the four frame-count properties above (`"latency"`,
+    /// `"safety"`, `"stream"`, `"buffer"`) that the HAL refused to answer.
+    /// Those fields are then defaulted to 0, which is indistinguishable from
+    /// a genuine zero reading unless a caller also checks this list — that
+    /// matters because `inputPathSeconds` sums exactly these four figures.
+    public let unreadableProperties: [String]
 
     public init(id: AudioObjectID, uid: String, name: String,
                 inputChannels: Int, outputChannels: Int,
                 nominalSampleRate: Double, availableSampleRates: [Double],
                 latencyFrames: UInt32, safetyOffsetFrames: UInt32,
-                streamLatencyFrames: UInt32, bufferFrameSize: UInt32) {
+                streamLatencyFrames: UInt32, bufferFrameSize: UInt32,
+                unreadableProperties: [String] = []) {
         self.id = id
         self.uid = uid
         self.name = name
@@ -32,6 +39,7 @@ public struct AudioDeviceInfo {
         self.safetyOffsetFrames = safetyOffsetFrames
         self.streamLatencyFrames = streamLatencyFrames
         self.bufferFrameSize = bufferFrameSize
+        self.unreadableProperties = unreadableProperties
     }
 }
 
@@ -114,8 +122,22 @@ public enum DeviceDiscovery {
                                   kAudioObjectPropertyScopeGlobal) ?? 0
         let ranges: [AudioValueRange] = array(id, kAudioDevicePropertyAvailableNominalSampleRates,
                                               kAudioObjectPropertyScopeGlobal)
-        // Devices report ranges; for discrete rates minimum == maximum.
-        let rates = ranges.map { Double($0.mMaximum) }.sorted()
+        // Devices report ranges; for discrete rates minimum == maximum. Some
+        // drivers (aggregate devices commonly do) advertise a continuous
+        // range instead, so expand each range to the standard rates it
+        // contains rather than collapsing it to its maximum.
+        let rates = expandSampleRateRanges(ranges)
+
+        var unreadable: [String] = []
+        let latency: UInt32? = value(id, kAudioDevicePropertyLatency, scope)
+        let safety: UInt32? = value(id, kAudioDevicePropertySafetyOffset, scope)
+        let stream = firstStreamLatency(id, scope: scope)
+        let buffer: UInt32? = value(id, kAudioDevicePropertyBufferFrameSize,
+                                    kAudioObjectPropertyScopeGlobal)
+        if latency == nil { unreadable.append("latency") }
+        if safety == nil { unreadable.append("safety") }
+        if stream == nil { unreadable.append("stream") }
+        if buffer == nil { unreadable.append("buffer") }
 
         return AudioDeviceInfo(
             id: id,
@@ -125,12 +147,42 @@ public enum DeviceDiscovery {
             outputChannels: channelCount(id, scope: kAudioObjectPropertyScopeOutput),
             nominalSampleRate: Double(rate),
             availableSampleRates: rates,
-            latencyFrames: value(id, kAudioDevicePropertyLatency, scope) ?? 0,
-            safetyOffsetFrames: value(id, kAudioDevicePropertySafetyOffset, scope) ?? 0,
-            streamLatencyFrames: firstStreamLatency(id, scope: scope),
-            bufferFrameSize: value(id, kAudioDevicePropertyBufferFrameSize,
-                                   kAudioObjectPropertyScopeGlobal) ?? 0
+            latencyFrames: latency ?? 0,
+            safetyOffsetFrames: safety ?? 0,
+            streamLatencyFrames: stream ?? 0,
+            bufferFrameSize: buffer ?? 0,
+            unreadableProperties: unreadable
         )
+    }
+
+    /// Standard PCM sample rates used to expand continuous `AudioValueRange`s
+    /// from `kAudioDevicePropertyAvailableNominalSampleRates`. Drivers for
+    /// aggregate/continuous-range devices report a single [min, max]
+    /// interval rather than discrete rates; without expanding it,
+    /// `availableSampleRates` would only ever contain the two endpoints, so a
+    /// device that plainly supports (say) 44100 could be reported as not
+    /// supporting it because 44100 never appears in the list.
+    private static let standardSampleRates: [Double] = [
+        8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000,
+        88200, 96000, 176400, 192000
+    ]
+
+    /// `internal` rather than `private` so `@testable import` can exercise
+    /// this pure logic directly, the same way `checkHFP`/`selectSampleRate`/
+    /// `inputPathSeconds` are tested, without touching the HAL.
+    static func expandSampleRateRanges(_ ranges: [AudioValueRange]) -> [Double] {
+        var rates = Set<Double>()
+        for range in ranges {
+            if range.mMinimum == range.mMaximum {
+                rates.insert(range.mMinimum)
+            } else {
+                for candidate in standardSampleRates
+                where candidate >= range.mMinimum && candidate <= range.mMaximum {
+                    rates.insert(candidate)
+                }
+            }
+        }
+        return rates.sorted()
     }
 
     /// Case-insensitive substring match on the device name, restricted to
@@ -181,7 +233,8 @@ public enum DeviceDiscovery {
         var size = UInt32(MemoryLayout<T>.size)
         let buffer = UnsafeMutablePointer<T>.allocate(capacity: 1)
         defer { buffer.deallocate() }
-        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, buffer) == noErr else {
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, buffer) == noErr,
+              size == UInt32(MemoryLayout<T>.size) else {
             return nil
         }
         return buffer.pointee
@@ -198,12 +251,14 @@ public enum DeviceDiscovery {
               size > 0 else { return [] }
 
         let count = Int(size) / MemoryLayout<T>.size
+        guard count > 0 else { return [] }
+        size = UInt32(count * MemoryLayout<T>.size)   // never authorize more than we allocated
         let buffer = UnsafeMutablePointer<T>.allocate(capacity: count)
         defer { buffer.deallocate() }
         guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, buffer) == noErr else {
             return []
         }
-        return Array(UnsafeBufferPointer(start: buffer, count: count))
+        return Array(UnsafeBufferPointer(start: buffer, count: Int(size) / MemoryLayout<T>.size))
     }
 
     private static func string(_ id: AudioObjectID,
@@ -235,6 +290,7 @@ public enum DeviceDiscovery {
             byteCount: Int(size),
             alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { raw.deallocate() }
+        raw.initializeMemory(as: UInt8.self, repeating: 0, count: Int(size))
         guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, raw) == noErr else {
             return 0
         }
@@ -244,17 +300,18 @@ public enum DeviceDiscovery {
     }
 
     private static func firstStreamLatency(_ id: AudioObjectID,
-                                           scope: AudioObjectPropertyScope) -> UInt32 {
+                                           scope: AudioObjectPropertyScope) -> UInt32? {
         let streams: [AudioStreamID] = array(id, kAudioDevicePropertyStreams, scope)
-        guard let stream = streams.first else { return 0 }
+        guard let stream = streams.first else { return nil }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioStreamPropertyLatency,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
         var size = UInt32(MemoryLayout<UInt32>.size)
         var latency: UInt32 = 0
-        guard AudioObjectGetPropertyData(stream, &address, 0, nil, &size, &latency) == noErr else {
-            return 0
+        guard AudioObjectGetPropertyData(stream, &address, 0, nil, &size, &latency) == noErr,
+              size == UInt32(MemoryLayout<UInt32>.size) else {
+            return nil
         }
         return latency
     }
