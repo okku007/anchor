@@ -48,7 +48,11 @@ func intOption(_ arguments: [String], _ name: String, default fallback: Int) -> 
 }
 
 func runPassthrough(_ arguments: [String]) {
-    let bufferFrames = UInt32(intOption(arguments, "--buffer", default: 256))
+    let bufferOption = intOption(arguments, "--buffer", default: 256)
+    guard let bufferFrames = UInt32(exactly: bufferOption), bufferFrames > 0 else {
+        print("invalid --buffer value: \(bufferOption) (must be a positive integer)")
+        exit(6)
+    }
     let seconds = intOption(arguments, "--seconds", default: 30)
 
     guard let input = DeviceDiscovery.find(nameContains: "BlackHole",

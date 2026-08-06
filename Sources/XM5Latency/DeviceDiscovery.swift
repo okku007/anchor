@@ -45,7 +45,7 @@ public struct AudioDeviceInfo {
 
 // MARK: - Decisions (pure, unit-tested)
 
-public enum HFPStatus: Equatable {
+public enum HFPStatus: Equatable, Sendable {
     case ok
     /// The device is running at a telephony rate, which means macOS has
     /// switched the link from A2DP to HFP. See BUILD_SPEC §9.

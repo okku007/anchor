@@ -1,5 +1,6 @@
 import CoreAudio
 import Darwin
+import Foundation
 import RTPrimitives
 
 /// State reachable from an audio thread.
@@ -17,16 +18,6 @@ public struct PassthroughState {
     public let framesIn: OpaquePointer
     public let framesOut: OpaquePointer
 }
-
-// `Error` requires `Sendable` under Swift 6 strict concurrency, so the
-// compiler needs every associated value of `EngineError` to be `Sendable`
-// too. `HFPStatus` (from the already-landed `DeviceDiscovery.swift`, which
-// this task does not modify) is a plain `Double`/no-payload enum and is
-// trivially safe to share across threads — it simply predates an explicit
-// annotation. A same-module checked `Sendable` conformance must live in the
-// declaring file, so this is declared `@unchecked` here instead of editing
-// the locked file.
-extension HFPStatus: @unchecked Sendable {}
 
 public enum EngineError: Error, CustomStringConvertible {
     case deviceNotFound(String)
@@ -115,6 +106,25 @@ let passthroughInputProc: AudioDeviceIOProc = {
     return noErr
 }
 
+/// Zero-fills every buffer CoreAudio handed us in an `AudioBufferList`,
+/// including any beyond the first (e.g. a deinterleaved device presenting
+/// more than one). `AudioBufferList.mBuffers` is the leading element of a C
+/// flexible array whose true length is `mNumberBuffers`; walking it via a
+/// pointer to that leading element (rather than a Swift collection wrapper)
+/// keeps this real-time safe. No allocation, no ARC.
+@inline(__always)
+private func silenceAllBuffers(_ list: UnsafeMutablePointer<AudioBufferList>) {
+    let count = Int(list.pointee.mNumberBuffers)
+    withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
+        for i in 0..<count {
+            let buffer = firstBuffer[i]
+            if let data = buffer.mData {
+                memset(data, 0, Int(buffer.mDataByteSize))
+            }
+        }
+    }
+}
+
 /// Drains the ring to the XM5.
 let passthroughOutputProc: AudioDeviceIOProc = {
     _, _, _, _, outOutputData, _, clientData in
@@ -124,7 +134,13 @@ let passthroughOutputProc: AudioDeviceIOProc = {
     let start = mach_absolute_time()
 
     let list = outOutputData.pointee
-    guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else { return noErr }
+    guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else {
+        // Never emit garbage into someone's ears on a channel-layout
+        // surprise — silence whatever buffer(s) CoreAudio actually gave us
+        // even though we can't route ring audio into an unexpected layout.
+        silenceAllBuffers(outOutputData)
+        return noErr
+    }
 
     let channels = Int(list.mBuffers.mNumberChannels)
     let destination = data.assumingMemoryBound(to: Float.self)
@@ -250,11 +266,13 @@ public final class PassthroughEngine {
         var status = AudioDeviceCreateIOProcID(input.id, passthroughInputProc,
                                                context, &inputProcID)
         guard status == noErr else {
+            stop()
             throw EngineError.coreAudio("AudioDeviceCreateIOProcID(input)", status)
         }
         status = AudioDeviceCreateIOProcID(output.id, passthroughOutputProc,
                                            context, &outputProcID)
         guard status == noErr else {
+            stop()
             throw EngineError.coreAudio("AudioDeviceCreateIOProcID(output)", status)
         }
 
@@ -263,17 +281,26 @@ public final class PassthroughEngine {
         // fill level.
         status = AudioDeviceStart(output.id, outputProcID)
         guard status == noErr else {
+            stop()
             throw EngineError.coreAudio("AudioDeviceStart(output)", status)
         }
         status = AudioDeviceStart(input.id, inputProcID)
         guard status == noErr else {
+            // Output is already live at this point — stop() below must (and
+            // does) unwind it, not just the not-yet-started input side.
+            stop()
             throw EngineError.coreAudio("AudioDeviceStart(input)", status)
         }
         running = true
     }
 
+    /// Stops and destroys whatever IOProcs currently exist, regardless of
+    /// `running`. Gated on `inputProcID`/`outputProcID` being non-nil rather
+    /// than on `running` so it is safe to call from `start()`'s failure paths
+    /// (where a proc can be created or even actively running before `running`
+    /// is ever set `true`) as well as from `deinit`. Idempotent: once both IDs
+    /// are nil, repeat calls no-op.
     public func stop() {
-        guard running else { return }
         if let inputProcID {
             AudioDeviceStop(input.id, inputProcID)
             AudioDeviceDestroyIOProcID(input.id, inputProcID)
