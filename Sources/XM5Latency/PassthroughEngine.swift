@@ -1,0 +1,307 @@
+import CoreAudio
+import Darwin
+import RTPrimitives
+
+/// State reachable from an audio thread.
+///
+/// Plain-old-data only — pointers and integers. `PassthroughEngine` below is a
+/// class and is deliberately NOT referenced from any IOProc; the procs receive
+/// a pointer to this struct instead. That is what guarantees no ARC traffic on
+/// the audio thread.
+public struct PassthroughState {
+    public let ring: RingBuffer
+    public let channels: Int
+    public let procTicksTotal: OpaquePointer
+    public let procTicksMax: OpaquePointer
+    public let procCalls: OpaquePointer
+    public let framesIn: OpaquePointer
+    public let framesOut: OpaquePointer
+}
+
+// `Error` requires `Sendable` under Swift 6 strict concurrency, so the
+// compiler needs every associated value of `EngineError` to be `Sendable`
+// too. `HFPStatus` (from the already-landed `DeviceDiscovery.swift`, which
+// this task does not modify) is a plain `Double`/no-payload enum and is
+// trivially safe to share across threads — it simply predates an explicit
+// annotation. A same-module checked `Sendable` conformance must live in the
+// declaring file, so this is declared `@unchecked` here instead of editing
+// the locked file.
+extension HFPStatus: @unchecked Sendable {}
+
+public enum EngineError: Error, CustomStringConvertible {
+    case deviceNotFound(String)
+    case hfpDetected(String, HFPStatus)
+    case unsupportedChannelCount(String, Int)
+    case coreAudio(String, OSStatus)
+    /// `DeviceDiscovery.setNominalSampleRate` returning `true` only means the
+    /// HAL accepted the request — CoreAudio applies sample-rate changes
+    /// asynchronously. This fires when a bounded read-back poll after the
+    /// request never observes the device actually running at the requested
+    /// rate, which prevents starting IO silently at the wrong rate.
+    case sampleRateDidNotConverge(String, requested: Double, observed: Double)
+
+    public var description: String {
+        switch self {
+        case .deviceNotFound(let name):
+            return "Device not found: \(name)"
+        case .hfpDetected(let name, let status):
+            return """
+            \(name) is not in A2DP mode (\(status)).
+            macOS has switched the link to HFP, which collapses audio to telephone
+            bandwidth and would make any measurement meaningless. Make sure the
+            input device is BlackHole 2ch and not the earbuds' microphone.
+            See BUILD_SPEC §9.
+            """
+        case .unsupportedChannelCount(let name, let count):
+            return "\(name) reports \(count) channels; this tool requires exactly 2."
+        case .coreAudio(let what, let status):
+            return "CoreAudio call failed: \(what) (OSStatus \(status))"
+        case .sampleRateDidNotConverge(let name, let requested, let observed):
+            return """
+            \(name) did not converge to \(requested) Hz after the HAL accepted the \
+            request (still reads \(observed) Hz). Sample-rate changes are \
+            asynchronous; starting IO now would measure the wrong rate silently.
+            """
+        }
+    }
+}
+
+public struct PassthroughStats {
+    public let overruns: UInt64
+    public let underruns: UInt64
+    public let framesIn: UInt64
+    public let framesOut: UInt64
+    public let procCalls: UInt64
+    public let meanProcSeconds: Double
+    public let maxProcSeconds: Double
+    public let ringFillFrames: Int
+}
+
+// MARK: - IOProcs (audio threads)
+
+@inline(__always)
+private func recordProcTime(_ state: UnsafeMutablePointer<PassthroughState>,
+                            _ startTicks: UInt64) {
+    let elapsed = mach_absolute_time() &- startTicks
+    rt_atomic_add_relaxed(state.pointee.procTicksTotal, elapsed)
+    rt_atomic_add_relaxed(state.pointee.procCalls, 1)
+    // Monotonic max without a CAS loop: only ever grows, and a lost race
+    // costs one sample of a diagnostic figure.
+    if elapsed > rt_atomic_load_relaxed(state.pointee.procTicksMax) {
+        rt_atomic_store_release(state.pointee.procTicksMax, elapsed)
+    }
+}
+
+/// Reads BlackHole's input into the ring.
+let passthroughInputProc: AudioDeviceIOProc = {
+    _, _, inInputData, _, _, _, clientData in
+
+    guard let clientData else { return noErr }
+    let state = clientData.assumingMemoryBound(to: PassthroughState.self)
+    let start = mach_absolute_time()
+
+    let list = inInputData.pointee
+    guard list.mNumberBuffers == 1,
+          let data = list.mBuffers.mData,
+          Int(list.mBuffers.mNumberChannels) == state.pointee.channels
+    else { return noErr }
+
+    let bytesPerFrame = state.pointee.channels * MemoryLayout<Float>.size
+    let frames = Int(list.mBuffers.mDataByteSize) / bytesPerFrame
+
+    ringWrite(state.pointee.ring, data.assumingMemoryBound(to: Float.self), frames)
+    rt_atomic_add_relaxed(state.pointee.framesIn, UInt64(frames))
+    recordProcTime(state, start)
+    return noErr
+}
+
+/// Drains the ring to the XM5.
+let passthroughOutputProc: AudioDeviceIOProc = {
+    _, _, _, _, outOutputData, _, clientData in
+
+    guard let clientData else { return noErr }
+    let state = clientData.assumingMemoryBound(to: PassthroughState.self)
+    let start = mach_absolute_time()
+
+    let list = outOutputData.pointee
+    guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else { return noErr }
+
+    let channels = Int(list.mBuffers.mNumberChannels)
+    let destination = data.assumingMemoryBound(to: Float.self)
+
+    if channels == state.pointee.channels {
+        let frames = Int(list.mBuffers.mDataByteSize) / (channels * MemoryLayout<Float>.size)
+        ringRead(state.pointee.ring, destination, frames)
+        rt_atomic_add_relaxed(state.pointee.framesOut, UInt64(frames))
+    } else {
+        // Never emit garbage into someone's ears on a channel-layout surprise.
+        memset(destination, 0, Int(list.mBuffers.mDataByteSize))
+    }
+
+    recordProcTime(state, start)
+    return noErr
+}
+
+// MARK: - Setup helpers (main thread only)
+
+/// Polls until `id` reports `nominalSampleRate == expected`, or gives up.
+///
+/// `DeviceDiscovery.setNominalSampleRate` returning `true` only means the HAL
+/// *accepted* the request — CoreAudio applies sample-rate changes
+/// asynchronously. Starting IO immediately after the request can silently
+/// start at the old rate with no visible symptom, so `PassthroughEngine.init`
+/// calls this and fails loudly instead of guessing. Main-thread-only setup
+/// code; never reachable from an IOProc.
+private func waitForSampleRateConvergence(_ id: AudioObjectID,
+                                          scope: AudioObjectPropertyScope,
+                                          expected: Double,
+                                          attempts: Int = 20,
+                                          pollInterval: TimeInterval = 0.05) -> Double {
+    var observed: Double = 0
+    for _ in 0..<attempts {
+        observed = DeviceDiscovery.describe(id: id, scope: scope)?.nominalSampleRate ?? 0
+        if observed == expected { return observed }
+        Thread.sleep(forTimeInterval: pollInterval)
+    }
+    return observed
+}
+
+// MARK: - Engine (main thread only)
+
+public final class PassthroughEngine {
+
+    private let input: AudioDeviceInfo
+    private let output: AudioDeviceInfo
+    private let statePointer: UnsafeMutablePointer<PassthroughState>
+    private var inputProcID: AudioDeviceIOProcID?
+    private var outputProcID: AudioDeviceIOProcID?
+    private var running = false
+
+    public init(input: AudioDeviceInfo,
+                output: AudioDeviceInfo,
+                bufferFrames: UInt32,
+                sampleRate: Double = 44100,
+                ringCapacityFrames: Int = 16384) throws {
+        guard input.inputChannels == 2 else {
+            throw EngineError.unsupportedChannelCount(input.name, input.inputChannels)
+        }
+        guard output.outputChannels == 2 else {
+            throw EngineError.unsupportedChannelCount(output.name, output.outputChannels)
+        }
+        let hfpStatus = checkHFP(output)
+        guard hfpStatus == .ok else {
+            throw EngineError.hfpDetected(output.name, hfpStatus)
+        }
+
+        self.input = input
+        self.output = output
+
+        DeviceDiscovery.setNominalSampleRate(input.id, sampleRate)
+        DeviceDiscovery.setNominalSampleRate(output.id, sampleRate)
+
+        // Sample-rate changes are asynchronous — read back and confirm the
+        // rate actually took before doing anything else, rather than trusting
+        // the HAL's "accepted" response. See EngineError.sampleRateDidNotConverge.
+        let observedInputRate = waitForSampleRateConvergence(
+            input.id, scope: kAudioObjectPropertyScopeInput, expected: sampleRate)
+        guard observedInputRate == sampleRate else {
+            throw EngineError.sampleRateDidNotConverge(
+                input.name, requested: sampleRate, observed: observedInputRate)
+        }
+        let observedOutputRate = waitForSampleRateConvergence(
+            output.id, scope: kAudioObjectPropertyScopeOutput, expected: sampleRate)
+        guard observedOutputRate == sampleRate else {
+            throw EngineError.sampleRateDidNotConverge(
+                output.name, requested: sampleRate, observed: observedOutputRate)
+        }
+
+        DeviceDiscovery.setBufferFrameSize(input.id, bufferFrames)
+        DeviceDiscovery.setBufferFrameSize(output.id, bufferFrames)
+
+        let state = PassthroughState(
+            ring: makeRingBuffer(capacityFrames: ringCapacityFrames, channels: 2),
+            channels: 2,
+            procTicksTotal: rt_atomic_alloc(0),
+            procTicksMax: rt_atomic_alloc(0),
+            procCalls: rt_atomic_alloc(0),
+            framesIn: rt_atomic_alloc(0),
+            framesOut: rt_atomic_alloc(0)
+        )
+        statePointer = UnsafeMutablePointer<PassthroughState>.allocate(capacity: 1)
+        statePointer.initialize(to: state)
+    }
+
+    deinit {
+        stop()
+        destroyRingBuffer(statePointer.pointee.ring)
+        rt_atomic_free(statePointer.pointee.procTicksTotal)
+        rt_atomic_free(statePointer.pointee.procTicksMax)
+        rt_atomic_free(statePointer.pointee.procCalls)
+        rt_atomic_free(statePointer.pointee.framesIn)
+        rt_atomic_free(statePointer.pointee.framesOut)
+        statePointer.deinitialize(count: 1)
+        statePointer.deallocate()
+    }
+
+    public func start() throws {
+        guard !running else { return }
+        let context = UnsafeMutableRawPointer(statePointer)
+
+        var status = AudioDeviceCreateIOProcID(input.id, passthroughInputProc,
+                                               context, &inputProcID)
+        guard status == noErr else {
+            throw EngineError.coreAudio("AudioDeviceCreateIOProcID(input)", status)
+        }
+        status = AudioDeviceCreateIOProcID(output.id, passthroughOutputProc,
+                                           context, &outputProcID)
+        guard status == noErr else {
+            throw EngineError.coreAudio("AudioDeviceCreateIOProcID(output)", status)
+        }
+
+        // Start the consumer first so the ring is being drained before it
+        // begins to fill; the reverse order would burn latency as standing
+        // fill level.
+        status = AudioDeviceStart(output.id, outputProcID)
+        guard status == noErr else {
+            throw EngineError.coreAudio("AudioDeviceStart(output)", status)
+        }
+        status = AudioDeviceStart(input.id, inputProcID)
+        guard status == noErr else {
+            throw EngineError.coreAudio("AudioDeviceStart(input)", status)
+        }
+        running = true
+    }
+
+    public func stop() {
+        guard running else { return }
+        if let inputProcID {
+            AudioDeviceStop(input.id, inputProcID)
+            AudioDeviceDestroyIOProcID(input.id, inputProcID)
+            self.inputProcID = nil
+        }
+        if let outputProcID {
+            AudioDeviceStop(output.id, outputProcID)
+            AudioDeviceDestroyIOProcID(output.id, outputProcID)
+            self.outputProcID = nil
+        }
+        running = false
+    }
+
+    public var stats: PassthroughStats {
+        let state = statePointer.pointee
+        let calls = rt_atomic_load_relaxed(state.procCalls)
+        let totalTicks = rt_atomic_load_relaxed(state.procTicksTotal)
+        let maxTicks = rt_atomic_load_relaxed(state.procTicksMax)
+        return PassthroughStats(
+            overruns: ringOverruns(state.ring),
+            underruns: ringUnderruns(state.ring),
+            framesIn: rt_atomic_load_relaxed(state.framesIn),
+            framesOut: rt_atomic_load_relaxed(state.framesOut),
+            procCalls: calls,
+            meanProcSeconds: calls > 0
+                ? HostTime.seconds(fromTicks: totalTicks) / Double(calls) : 0,
+            maxProcSeconds: HostTime.seconds(fromTicks: maxTicks),
+            ringFillFrames: ringFillFrames(state.ring)
+        )
+    }
+}

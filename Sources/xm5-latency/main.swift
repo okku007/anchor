@@ -40,17 +40,69 @@ func printDevices() {
     }
 }
 
+func intOption(_ arguments: [String], _ name: String, default fallback: Int) -> Int {
+    guard let index = arguments.firstIndex(of: name),
+          index + 1 < arguments.count,
+          let value = Int(arguments[index + 1]) else { return fallback }
+    return value
+}
+
+func runPassthrough(_ arguments: [String]) {
+    let bufferFrames = UInt32(intOption(arguments, "--buffer", default: 256))
+    let seconds = intOption(arguments, "--seconds", default: 30)
+
+    guard let input = DeviceDiscovery.find(nameContains: "BlackHole",
+                                           scope: kAudioObjectPropertyScopeInput) else {
+        print(EngineError.deviceNotFound("BlackHole 2ch"))
+        print("Install it from https://existential.audio/blackhole/ and set it as the system output.")
+        exit(3)
+    }
+    guard let output = DeviceDiscovery.find(nameContains: "WF-1000XM5",
+                                            scope: kAudioObjectPropertyScopeOutput) else {
+        print(EngineError.deviceNotFound("WF-1000XM5"))
+        print("Connect the earbuds and try again.")
+        exit(4)
+    }
+
+    do {
+        let engine = try PassthroughEngine(input: input, output: output,
+                                           bufferFrames: bufferFrames)
+        try engine.start()
+        print("Passthrough running: \(input.name) -> \(output.name), buffer \(bufferFrames) frames.")
+        print("Play something and set the system output to BlackHole 2ch. Running for \(seconds)s.")
+        Thread.sleep(forTimeInterval: Double(seconds))
+        engine.stop()
+
+        let stats = engine.stats
+        print("""
+
+        frames in / out:   \(stats.framesIn) / \(stats.framesOut)
+        overruns:          \(stats.overruns)
+        underruns:         \(stats.underruns)
+        ring fill:         \(stats.ringFillFrames) frames
+        IOProc mean / max: \(String(format: "%.1f", stats.meanProcSeconds * 1e6)) / \
+        \(String(format: "%.1f", stats.maxProcSeconds * 1e6)) µs
+        """)
+    } catch {
+        print(error)
+        exit(5)
+    }
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 switch arguments.first {
 case "devices":
     printDevices()
+case "passthrough":
+    runPassthrough(arguments)
 case let other:
     if let other { print("unknown command: \(other)") }
     print("""
     usage: xm5-latency <command>
 
       devices     list CoreAudio devices with latency properties
+      passthrough [--buffer N] [--seconds N]   pass BlackHole -> XM5
     """)
     exit(other == nil ? 1 : 2)
 }
