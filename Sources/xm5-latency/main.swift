@@ -1,6 +1,10 @@
 import Darwin
 import XM5Latency
 
+// Pay the one-time timebase init lock here, off any future real-time thread,
+// before anything else runs.
+HostTime.warmUp()
+
 // Subcommands are added by later tasks: devices, passthrough, measure, selftest.
 let arguments = Array(CommandLine.arguments.dropFirst())
 

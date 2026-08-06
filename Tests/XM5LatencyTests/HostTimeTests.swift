@@ -27,4 +27,24 @@ final class HostTimeTests: XCTestCase {
         while HostTime.now() == first { }
         XCTAssertGreaterThan(HostTime.now(), first)
     }
+
+    // These tests only confirm warmUp() is harmless and non-destructive to
+    // call repeatedly. They cannot observe the property that actually
+    // matters — that the one-time-init lock gets paid before the real-time
+    // thread ever touches a conversion function — since that is an ordering
+    // guarantee about *when* the call happens, not something a unit test can
+    // assert on from a single-threaded XCTest run.
+
+    func testWarmUpIsIdempotent() {
+        HostTime.warmUp()
+        HostTime.warmUp()
+        HostTime.warmUp()
+    }
+
+    func testConversionsUnaffectedByWarmUp() {
+        let before = HostTime.seconds(fromTicks: 1_000_000)
+        HostTime.warmUp()
+        let after = HostTime.seconds(fromTicks: 1_000_000)
+        XCTAssertEqual(before, after, accuracy: 1e-12)
+    }
 }
