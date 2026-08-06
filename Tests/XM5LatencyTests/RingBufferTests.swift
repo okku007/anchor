@@ -36,6 +36,31 @@ final class RingBufferTests: XCTestCase {
         XCTAssertEqual(ringUnderruns(ring), 0)
     }
 
+    func testWrapAroundPreservesOrderStereo() {
+        let ring = makeRingBuffer(capacityFrames: 8, channels: 2)
+        defer { destroyRingBuffer(ring) }
+
+        var scratch = [Float](repeating: 0, count: 12)
+
+        // Three write/read cycles of 6 frames (12 interleaved L/R samples)
+        // through an 8-frame stereo ring forces the write index past the wrap
+        // point twice, exercising the frames-to-samples scaling
+        // (`* ring.channels`) on both sides of the wrap — the one path
+        // `testWrapAroundPreservesOrder` (channels: 1) cannot cover, since
+        // that scaling degenerates to identity when channels == 1.
+        for cycle in 0..<3 {
+            let block: [Float] = (0..<6).flatMap { i -> [Float] in
+                let frame = Float(cycle * 6 + i)
+                return [frame, frame + 100]
+            }
+            _ = block.withUnsafeBufferPointer { ringWrite(ring, $0.baseAddress!, 6) }
+            scratch.withUnsafeMutableBufferPointer { ringRead(ring, $0.baseAddress!, 6) }
+            XCTAssertEqual(scratch, block, "cycle \(cycle)")
+        }
+        XCTAssertEqual(ringOverruns(ring), 0)
+        XCTAssertEqual(ringUnderruns(ring), 0)
+    }
+
     func testOverrunIsCountedAndBlockIsDropped() {
         let ring = makeRingBuffer(capacityFrames: 4, channels: 1)
         defer { destroyRingBuffer(ring) }

@@ -115,10 +115,19 @@ public func ringRead(_ ring: RingBuffer,
     rt_atomic_store_release(ring.readIndex, read &+ UInt64(frames))
 }
 
-/// Observers. Safe from any thread.
+/// Observers. Safe from any thread. The result is a snapshot: when called
+/// concurrently with the consumer it may over-estimate the fill level (the
+/// consumer can drain frames between the two loads below), but it will never
+/// under-estimate, and it will never underflow. Read `readIndex` before
+/// `writeIndex` to guarantee that: `writeIndex` only ever grows, and the
+/// `read` we already sampled is always <= the `write` we are about to sample,
+/// so `write &- read` cannot wrap around to a huge unsigned value. Loading in
+/// the opposite order can race with the consumer advancing `readIndex` past
+/// an already-captured `write`, which underflows and traps when converted to
+/// `Int`.
 public func ringFillFrames(_ ring: RingBuffer) -> Int {
-    let write = rt_atomic_load_acquire(ring.writeIndex)
     let read = rt_atomic_load_acquire(ring.readIndex)
+    let write = rt_atomic_load_acquire(ring.writeIndex)
     return Int(write &- read)
 }
 
