@@ -88,6 +88,7 @@ let passthroughInputProc: AudioDeviceIOProc = {
     _, _, inInputData, _, _, _, clientData in
 
     guard let clientData else { return noErr }
+    rt_trap_mark_current_thread_realtime()
     let state = clientData.assumingMemoryBound(to: PassthroughState.self)
     let start = mach_absolute_time()
 
@@ -130,6 +131,7 @@ let passthroughOutputProc: AudioDeviceIOProc = {
     _, _, _, _, outOutputData, _, clientData in
 
     guard let clientData else { return noErr }
+    rt_trap_mark_current_thread_realtime()
     let state = clientData.assumingMemoryBound(to: PassthroughState.self)
     let start = mach_absolute_time()
 
@@ -259,6 +261,17 @@ public final class PassthroughEngine {
         statePointer.deallocate()
     }
 
+    /// Arms the real-time safety trap for the lifetime of this engine.
+    /// Main thread only.
+    public func installSafetyTrap() {
+        rt_trap_reset()
+        rt_trap_install()
+    }
+
+    public var safetyViolations: UInt32 {
+        rt_trap_violation_count()
+    }
+
     public func start() throws {
         guard !running else { return }
         let context = UnsafeMutableRawPointer(statePointer)
@@ -301,6 +314,7 @@ public final class PassthroughEngine {
     /// is ever set `true`) as well as from `deinit`. Idempotent: once both IDs
     /// are nil, repeat calls no-op.
     public func stop() {
+        rt_trap_uninstall()
         if let inputProcID {
             AudioDeviceStop(input.id, inputProcID)
             AudioDeviceDestroyIOProcID(input.id, inputProcID)

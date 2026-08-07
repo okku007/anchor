@@ -71,6 +71,8 @@ func runPassthrough(_ arguments: [String]) {
     do {
         let engine = try PassthroughEngine(input: input, output: output,
                                            bufferFrames: bufferFrames)
+        let trapEnabled = arguments.contains("--trap")
+        if trapEnabled { engine.installSafetyTrap() }
         try engine.start()
         print("Passthrough running: \(input.name) -> \(output.name), buffer \(bufferFrames) frames.")
         print("Play something and set the system output to BlackHole 2ch. Running for \(seconds)s.")
@@ -87,6 +89,9 @@ func runPassthrough(_ arguments: [String]) {
         IOProc mean / max: \(String(format: "%.1f", stats.meanProcSeconds * 1e6)) / \
         \(String(format: "%.1f", stats.maxProcSeconds * 1e6)) µs
         """)
+        if trapEnabled {
+            print("RT violations:     \(engine.safetyViolations)")
+        }
     } catch {
         print(error)
         exit(5)
@@ -106,7 +111,7 @@ case let other:
     usage: xm5-latency <command>
 
       devices     list CoreAudio devices with latency properties
-      passthrough [--buffer N] [--seconds N]   pass BlackHole -> XM5
+      passthrough [--buffer N] [--seconds N] [--trap]   pass BlackHole -> XM5
     """)
     exit(other == nil ? 1 : 2)
 }
