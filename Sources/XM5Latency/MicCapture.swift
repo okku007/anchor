@@ -26,6 +26,14 @@ let micCaptureProc: AudioDeviceIOProc = {
     guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else { return noErr }
 
     let channels = Int(list.mBuffers.mNumberChannels)
+    guard channels > 0 else {
+        // Swift integer division by zero is a hard trap, not a NaN — a
+        // buffer reporting 0 channels would otherwise kill the process from
+        // this real-time thread (Task 7 review fix, I2). Nothing is played
+        // from a capture path, so there is no analogous silencing concern
+        // here (contrast clickSourceProc's I1 fix).
+        return noErr
+    }
     let frames = Int(list.mBuffers.mDataByteSize) / (channels * MemoryLayout<Float>.size)
     let source = data.assumingMemoryBound(to: Float.self)
 
@@ -42,9 +50,14 @@ let micCaptureProc: AudioDeviceIOProc = {
     // under an unoptimized (-Onone) build, and this proc runs on the
     // real-time thread. See silenceAllBuffers in PassthroughEngine.swift for
     // the same pattern and the measurement behind it.
+    // `storage` is hoisted out of the loop (Task 7 review fix, M7): reaching
+    // it via `state.pointee.storage` inside the loop re-reads the whole
+    // 5-field struct on every iteration for no reason — these are the
+    // hottest lines in the project.
+    let storage = state.pointee.storage
     var frame = 0
     while frame < count {
-        state.pointee.storage[index + frame] = source[frame * channels]
+        storage[index + frame] = source[frame * channels]
         frame += 1
     }
     index += count
@@ -73,6 +86,48 @@ public final class MicCapture {
         self.sampleRate = sampleRate
         self.capacityFrames = Int(sampleRate * capacitySeconds)
 
+        // The whole measurement chain assumes every device involved runs at
+        // `sampleRate` — this project's global 44100 Hz constraint. Without
+        // setting and confirming it here, a mic left running at whatever
+        // rate it already happened to be at would silently corrupt every
+        // downstream sample-offset-to-seconds conversion — an 8.8% error at
+        // 48 kHz, larger than several of the effects this project exists to
+        // distinguish, with no visible symptom. Mirrors PassthroughEngine
+        // .init's identical pattern for its own two devices (Task 7 review
+        // fix, I3). Setting a rate the device already reports returns on the
+        // first poll, at negligible cost.
+        DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+        let observedRate = waitForSampleRateConvergence(
+            device.id, scope: kAudioObjectPropertyScopeInput, expected: sampleRate)
+        guard observedRate == sampleRate else {
+            throw EngineError.sampleRateDidNotConverge(
+                device.name, requested: sampleRate, observed: observedRate)
+        }
+
+        statePointer = MicCapture.allocateState(capacityFrames: capacityFrames)
+    }
+
+    /// Test-only construction path that skips the sample-rate set/verify step
+    /// above entirely — no CoreAudio call of any kind. `internal`, so it is
+    /// invisible outside the `XM5Latency` module: in particular the
+    /// `xm5-latency` executable target only ever sees `public` API, so this
+    /// is unreachable from any real orchestration code and reachable only
+    /// via `@testable import` (or another file inside this module, which
+    /// must never use it either). Exists solely so hardware-free tests can
+    /// exercise `beginCapture()`, `stop()`, the atomic accessors, and
+    /// `withCapturedSamples` against a real instance without opening a
+    /// device. Every real caller must go through the throwing public
+    /// initializer above, which always verifies.
+    internal init(unverifiedDevice device: AudioDeviceInfo,
+                  sampleRate: Double = 44100,
+                  capacitySeconds: Double = 1.5) {
+        self.device = device
+        self.sampleRate = sampleRate
+        self.capacityFrames = Int(sampleRate * capacitySeconds)
+        statePointer = MicCapture.allocateState(capacityFrames: capacityFrames)
+    }
+
+    private static func allocateState(capacityFrames: Int) -> UnsafeMutablePointer<CaptureState> {
         let storage = UnsafeMutablePointer<Float>.allocate(capacity: capacityFrames)
         storage.initialize(repeating: 0, count: capacityFrames)
 
@@ -83,8 +138,9 @@ public final class MicCapture {
             startHostTime: rt_atomic_alloc(0),
             capturing: rt_atomic_alloc(0)
         )
-        statePointer = UnsafeMutablePointer<CaptureState>.allocate(capacity: 1)
-        statePointer.initialize(to: state)
+        let pointer = UnsafeMutablePointer<CaptureState>.allocate(capacity: 1)
+        pointer.initialize(to: state)
+        return pointer
     }
 
     deinit {
@@ -144,6 +200,13 @@ public final class MicCapture {
         rt_atomic_load_acquire(statePointer.pointee.capturing) != 0
     }
 
+    /// Host time of the first frame written during the most recent
+    /// `beginCapture()`, or 0 if no frame has been captured yet since —
+    /// the same "0 means nothing new" convention `ClickSource.emitHostTime`
+    /// documents. A `beginCapture()` racing an in-flight IOProc can, in a
+    /// narrow window, leave this at 0 while `capturedFrames` still advances
+    /// (Task 7 review fix, M2, documentation only); treat 0 here as "no
+    /// valid capture" when correlating.
     public var startHostTime: UInt64 {
         rt_atomic_load_acquire(statePointer.pointee.startHostTime)
     }

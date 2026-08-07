@@ -6,7 +6,10 @@ import XCTest
 
 /// Hardware-free coverage for `ClickSource`. Nothing in this file registers
 /// an IOProc against a real device, calls `AudioDeviceStart`, or opens an
-/// audio stream — `start()` is never called anywhere below.
+/// audio stream — `start()` is never called anywhere below, and the one test
+/// that calls the public, throwing `init(device:sampleRate:chirp:)` does so
+/// specifically to prove it *fails* against an unreachable device, never to
+/// get a working instance from it.
 ///
 /// Two layers of coverage:
 ///
@@ -22,6 +25,21 @@ import XCTest
 ///   effect (arming, host-time capture, the fill loop, wraparound) since
 ///   `ClickSource.statePointer` is `private` and there is no other way to
 ///   drive the class's own internal state without real IO.
+///
+/// **Task 7 review fix, I3:** the public initializer now sets and verifies
+/// the device's sample rate before doing anything else (matching
+/// `PassthroughEngine.init`), which means it can no longer succeed against a
+/// fake device ID — there is no such thing as a hardware-free *successful*
+/// call to it any more (`PassthroughEngine.init` has had this same property,
+/// untested for exactly this reason, since it was written). The class-level
+/// tests below that need a *working* instance construct one via
+/// `ClickSource(unverifiedDevice:chirp:)` instead — an `internal`,
+/// non-throwing initializer that skips the CoreAudio rate check entirely.
+/// It is invisible outside this module (the `xm5-latency` executable target
+/// only ever sees `public` API), reachable only from `@testable import` or
+/// another file inside `XM5Latency` itself, and documented at its
+/// declaration as test-only. `testInitThrowsSampleRateDidNotConvergeForUnreachableDevice`
+/// below is what proves the *public* initializer's new rate-check fires.
 final class ClickSourceTests: XCTestCase {
 
     // MARK: - Fixtures
@@ -110,6 +128,65 @@ final class ClickSourceTests: XCTestCase {
         UnsafeMutableRawPointer(list).deallocate()
     }
 
+    /// A genuine two-buffer `AudioBufferList`, matching what a deinterleaved
+    /// output device presents. `mBuffers` is the leading element of a C
+    /// flexible array whose true length is `mNumberBuffers`, so this needs
+    /// storage sized for two `AudioBuffer`s, not just
+    /// `sizeof(AudioBufferList)` — same technique as
+    /// `PassthroughEngineRTSafetyTests.makeTwoBufferList`.
+    private func makeTwoBufferList(frames: Int, fill: Float) -> UnsafeMutablePointer<AudioBufferList> {
+        let byteSize = MemoryLayout<AudioBufferList>.stride + MemoryLayout<AudioBuffer>.stride
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: byteSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        list.pointee.mNumberBuffers = 2
+        withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
+            for i in 0..<2 {
+                let data = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+                data.initialize(repeating: fill, count: frames)
+                firstBuffer[i] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: UInt32(frames * MemoryLayout<Float>.size),
+                    mData: UnsafeMutableRawPointer(data))
+            }
+        }
+        return list
+    }
+
+    private func freeTwoBufferList(_ list: UnsafeMutablePointer<AudioBufferList>) {
+        withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
+            for i in 0..<2 {
+                if let data = firstBuffer[i].mData {
+                    let typed = data.assumingMemoryBound(to: Float.self)
+                    typed.deinitialize(count: Int(firstBuffer[i].mDataByteSize) / MemoryLayout<Float>.size)
+                    typed.deallocate()
+                }
+            }
+        }
+        UnsafeMutableRawPointer(list).deallocate()
+    }
+
+    /// A single-buffer `AudioBufferList` whose `mData` is `nil` — CoreAudio
+    /// is documented to allow this for a buffer that is temporarily
+    /// unavailable.
+    private func makeBufferListWithNilData(channels: Int,
+                                           frames: Int) -> UnsafeMutablePointer<AudioBufferList> {
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: MemoryLayout<AudioBufferList>.stride,
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+        let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        list.pointee.mNumberBuffers = 1
+        list.pointee.mBuffers = AudioBuffer(
+            mNumberChannels: UInt32(channels),
+            mDataByteSize: UInt32(frames * channels * MemoryLayout<Float>.size),
+            mData: nil)
+        return list
+    }
+
+    private func freeBufferListStructOnly(_ list: UnsafeMutablePointer<AudioBufferList>) {
+        UnsafeMutableRawPointer(list).deallocate()
+    }
+
     private func makeTimeStamp(hostTime: UInt64,
                                valid: Bool) -> UnsafeMutablePointer<AudioTimeStamp> {
         let raw = UnsafeMutableRawPointer.allocate(
@@ -134,28 +211,21 @@ final class ClickSourceTests: XCTestCase {
                                          count: Int(buffer.mDataByteSize) / MemoryLayout<Float>.size))
     }
 
-    // MARK: - Construction / teardown
+    // MARK: - Construction / teardown (via the test-only, unverified initializer)
 
-    func testInitDoesNotThrowAndSetsChirpFrames() throws {
-        let source = try ClickSource(device: fakeDevice(), chirp: [0.1, 0.2, 0.3, 0.4, 0.5])
+    func testUnverifiedInitSetsChirpFrames() {
+        let source = ClickSource(unverifiedDevice: fakeDevice(), chirp: [0.1, 0.2, 0.3, 0.4, 0.5])
         XCTAssertEqual(source.chirpFrames, 5)
     }
 
-    func testInitAcceptsDefaultSampleRate() throws {
-        // sampleRate defaults to 44100 and is not otherwise observable here;
-        // this just pins that the defaulted initializer keeps compiling and
-        // succeeding, per the brief's exact signature.
-        XCTAssertNoThrow(try ClickSource(device: fakeDevice(), chirp: [0, 0, 0]))
-    }
-
-    func testDeinitWithoutStartDoesNotCrash() throws {
-        var source: ClickSource? = try ClickSource(device: fakeDevice(), chirp: [0.5, 0.5])
+    func testDeinitWithoutStartDoesNotCrash() {
+        var source: ClickSource? = ClickSource(unverifiedDevice: fakeDevice(), chirp: [0.5, 0.5])
         source = nil
         XCTAssertNil(source)
     }
 
-    func testStopBeforeStartIsANoOp() throws {
-        let source = try ClickSource(device: fakeDevice(), chirp: [0.5, 0.5])
+    func testStopBeforeStartIsANoOp() {
+        let source = ClickSource(unverifiedDevice: fakeDevice(), chirp: [0.5, 0.5])
         // procID is nil the whole time here, so this never calls into
         // CoreAudio at all (see the `if let procID` gate in ClickSource.stop()).
         source.stop()
@@ -163,22 +233,47 @@ final class ClickSourceTests: XCTestCase {
         XCTAssertEqual(source.firedCount, 0)
     }
 
+    // MARK: - I3: the public initializer's new sample-rate verification
+
+    /// Proves the fix for I3 (Task 7 review): the public initializer now
+    /// sets and verifies the device's nominal sample rate before doing
+    /// anything else, exactly like `PassthroughEngine.init`. A device ID
+    /// that cannot be described by the HAL can never converge, so this must
+    /// throw `sampleRateDidNotConverge` rather than silently succeed with an
+    /// unverified rate. Runs the real polling loop (`waitForSampleRateConvergence`'s
+    /// default 20 attempts x 50ms), so this test takes about a second — that
+    /// cost is inherent to testing the real convergence-failure path
+    /// hardware-free, not a bug in the test.
+    func testInitThrowsSampleRateDidNotConvergeForUnreachableDevice() {
+        let device = fakeDevice()
+        XCTAssertThrowsError(try ClickSource(device: device, chirp: [0.1, 0.2, 0.3])) { error in
+            guard case let EngineError.sampleRateDidNotConverge(name, requested, observed) = error else {
+                XCTFail("expected sampleRateDidNotConverge, got \(error)")
+                return
+            }
+            XCTAssertEqual(name, device.name)
+            XCTAssertEqual(requested, 44100)
+            XCTAssertEqual(observed, 0,
+                           "an undescribable device ID reads back as 0 Hz on every poll")
+        }
+    }
+
     // MARK: - Atomic-backed accessors: initial values
 
-    func testEmitHostTimeStartsAtZero() throws {
-        let source = try ClickSource(device: fakeDevice(), chirp: [0.1, 0.2])
+    func testEmitHostTimeStartsAtZero() {
+        let source = ClickSource(unverifiedDevice: fakeDevice(), chirp: [0.1, 0.2])
         XCTAssertEqual(source.emitHostTime, 0)
     }
 
-    func testFiredCountStartsAtZero() throws {
-        let source = try ClickSource(device: fakeDevice(), chirp: [0.1, 0.2])
+    func testFiredCountStartsAtZero() {
+        let source = ClickSource(unverifiedDevice: fakeDevice(), chirp: [0.1, 0.2])
         XCTAssertEqual(source.firedCount, 0)
     }
 
     // MARK: - fire() at the class level
 
-    func testFireIsSafeToCallRepeatedlyWithoutHardware() throws {
-        let source = try ClickSource(device: fakeDevice(), chirp: [0.1, 0.2, 0.3])
+    func testFireIsSafeToCallRepeatedlyWithoutHardware() {
+        let source = ClickSource(unverifiedDevice: fakeDevice(), chirp: [0.1, 0.2, 0.3])
         source.fire()
         source.fire()
         // With no IOProc ever running, nothing consumes the arm request:
@@ -189,10 +284,10 @@ final class ClickSourceTests: XCTestCase {
 
     // MARK: - chirpFrames arithmetic
 
-    func testChirpFramesMatchesInputArrayCountForVariousSizes() throws {
+    func testChirpFramesMatchesInputArrayCountForVariousSizes() {
         for count in [1, 2, 8, 441] {
             let chirp = [Float](repeating: 0.1, count: count)
-            let source = try ClickSource(device: fakeDevice(), chirp: chirp)
+            let source = ClickSource(unverifiedDevice: fakeDevice(), chirp: chirp)
             XCTAssertEqual(source.chirpFrames, count)
         }
     }
@@ -345,6 +440,139 @@ final class ClickSourceTests: XCTestCase {
         XCTAssertEqual(status2, noErr)
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.emitHostTime), 77)
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.firedCount), 1)
+    }
+
+    // MARK: - clickSourceProc: guard / early-return paths (I1, I2, M3)
+
+    /// I1: with no `clientData`, there is no state to consult, but the
+    /// output buffer must still be silenced rather than left playing
+    /// whatever stale bytes the HAL had in it. Pre-fix, this test fails:
+    /// the old code returned `noErr` without touching `outOutputData` at all.
+    func testProcSilencesOutputWhenClientDataIsNil() {
+        let output = makeBufferList(frames: 4, channels: 2, fill: 0.9)
+        let input = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeBufferList(output)
+            freeUnusedBufferList(input)
+            freeTimeStamp(ts)
+        }
+
+        let status = clickSourceProc(0, ts, input, ts, output, ts, nil)
+
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(interleaved(output), [Float](repeating: 0, count: 8))
+    }
+
+    /// I1: a deinterleaved (multi-buffer) device. Pre-fix, the chirp is
+    /// never emitted for such a device AND the stale buffer contents are
+    /// left untouched — this test fails pre-fix on the second assertion.
+    func testProcSilencesBothBuffersOnMultiBufferOutputList() {
+        let state = makeClickState(chirp: [1, 1, 1])
+        rt_atomic_store_release(state.pointee.armed, 1)
+        let output = makeTwoBufferList(frames: 4, fill: 0.6)
+        let input = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeClickState(state)
+            freeTwoBufferList(output)
+            freeUnusedBufferList(input)
+            freeTimeStamp(ts)
+        }
+
+        let status = clickSourceProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        withUnsafeMutablePointer(to: &output.pointee.mBuffers) { firstBuffer in
+            for i in 0..<2 {
+                let data = firstBuffer[i].mData!.assumingMemoryBound(to: Float.self)
+                let count = Int(firstBuffer[i].mDataByteSize) / MemoryLayout<Float>.size
+                XCTAssertEqual(Array(UnsafeBufferPointer(start: data, count: count)),
+                               [Float](repeating: 0, count: count),
+                               "buffer \(i) should have been silenced")
+            }
+        }
+        // Nothing in state should have advanced — the guard returns before
+        // any of it is touched.
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.emitHostTime), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.firedCount), 0)
+    }
+
+    /// I1 / M3: `mNumberBuffers == 0` is a distinct edge of the same guard —
+    /// no buffer exists to silence, so this is really a no-crash test.
+    func testProcDoesNotCrashWhenBufferCountIsZero() {
+        let state = makeClickState(chirp: [1, 1, 1])
+        rt_atomic_store_release(state.pointee.armed, 1)
+        let output = makeUnusedBufferList()  // zero-initialized: mNumberBuffers == 0
+        let input = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeClickState(state)
+            freeUnusedBufferList(output)
+            freeUnusedBufferList(input)
+            freeTimeStamp(ts)
+        }
+
+        let status = clickSourceProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.emitHostTime), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.firedCount), 0)
+    }
+
+    /// I1 / M3: `mData == nil` on an otherwise well-formed single-buffer
+    /// list — CoreAudio is documented to allow a temporarily-unavailable
+    /// buffer. Nothing to silence (no pointer to write through), so again a
+    /// no-crash + state-untouched test.
+    func testProcDoesNotCrashWhenDataIsNil() {
+        let state = makeClickState(chirp: [1, 1, 1])
+        rt_atomic_store_release(state.pointee.armed, 1)
+        let output = makeBufferListWithNilData(channels: 2, frames: 4)
+        let input = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeClickState(state)
+            freeBufferListStructOnly(output)
+            freeUnusedBufferList(input)
+            freeTimeStamp(ts)
+        }
+
+        let status = clickSourceProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.emitHostTime), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.firedCount), 0)
+    }
+
+    /// I2: `mNumberChannels == 0` on an otherwise well-formed buffer. Swift
+    /// integer division by zero is a hard trap, not a NaN — pre-fix, this
+    /// exact test would crash the entire test process rather than fail an
+    /// assertion (there is no way to assert-catch a Swift trap in-process;
+    /// the fact that this test, and the whole suite, completes normally is
+    /// itself part of what proves the guard is in place). Also verifies I1's
+    /// silencing extends to this guard.
+    func testProcSilencesOutputAndDoesNotTrapWhenChannelsIsZero() {
+        let state = makeClickState(chirp: [1, 1, 1])
+        rt_atomic_store_release(state.pointee.armed, 1)
+        let output = makeBufferList(frames: 4, channels: 0, fill: 0.5)
+        let input = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeClickState(state)
+            freeBufferList(output)
+            freeUnusedBufferList(input)
+            freeTimeStamp(ts)
+        }
+
+        let status = clickSourceProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        // mDataByteSize is 0 for a 0-channel buffer, so there is nothing to
+        // read back — the absence of a crash here (and of the whole suite)
+        // is the assertion. State must still be untouched.
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.emitHostTime), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.firedCount), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.armed), 1)
     }
 
     // MARK: - Real-time safety of the rewritten fill loop (Deviation 1)

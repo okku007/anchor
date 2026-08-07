@@ -6,7 +6,10 @@ import XCTest
 
 /// Hardware-free coverage for `MicCapture`. Nothing in this file registers
 /// an IOProc against a real device, calls `AudioDeviceStart`, or opens an
-/// audio stream — `start()` is never called anywhere below.
+/// audio stream — `start()` is never called anywhere below, and the one test
+/// that calls the public, throwing `init(device:sampleRate:capacitySeconds:)`
+/// does so specifically to prove it *fails* against an unreachable device,
+/// never to get a working instance from it.
 ///
 /// Same two-layer approach as `ClickSourceTests.swift`:
 ///
@@ -19,6 +22,22 @@ import XCTest
 ///   the real production IOProc closure is called directly against a
 ///   hand-built `CaptureState` and synthetic `AudioBufferList`/
 ///   `AudioTimeStamp` values — no device required.
+///
+/// **Task 7 review fix, I3:** the public initializer now sets and verifies
+/// the device's sample rate before doing anything else (matching
+/// `PassthroughEngine.init`), which means it can no longer succeed against a
+/// fake device ID — there is no such thing as a hardware-free *successful*
+/// call to it any more (`PassthroughEngine.init` has had this same property,
+/// untested for exactly this reason, since it was written). The class-level
+/// tests below that need a *working* instance construct one via
+/// `MicCapture(unverifiedDevice:sampleRate:capacitySeconds:)` instead — an
+/// `internal`, non-throwing initializer that skips the CoreAudio rate check
+/// entirely. It is invisible outside this module (the `xm5-latency`
+/// executable target only ever sees `public` API), reachable only from
+/// `@testable import` or another file inside `XM5Latency` itself, and
+/// documented at its declaration as test-only.
+/// `testInitThrowsSampleRateDidNotConvergeForUnreachableDevice` below is
+/// what proves the *public* initializer's new rate-check fires.
 ///
 /// One thing this file deliberately does NOT claim to cover: that
 /// `MicCapture.withCapturedSamples`, called on a live class instance,
@@ -103,7 +122,9 @@ final class MicCaptureTests: XCTestCase {
 
     /// A zeroed, unused `AudioBufferList` for the parameter `micCaptureProc`
     /// never dereferences (`outOutputData`), which nonetheless must be a
-    /// valid pointer because the C signature is non-optional.
+    /// valid pointer because the C signature is non-optional. Also doubles
+    /// as an `mNumberBuffers == 0` input fixture (M3): it is zero-initialized,
+    /// so `mNumberBuffers` reads 0.
     private func makeUnusedBufferList() -> UnsafeMutablePointer<AudioBufferList> {
         let raw = UnsafeMutableRawPointer.allocate(
             byteCount: MemoryLayout<AudioBufferList>.stride,
@@ -114,6 +135,64 @@ final class MicCaptureTests: XCTestCase {
     }
 
     private func freeUnusedBufferList(_ list: UnsafeMutablePointer<AudioBufferList>) {
+        UnsafeMutableRawPointer(list).deallocate()
+    }
+
+    /// A genuine two-buffer `AudioBufferList`, matching what a deinterleaved
+    /// input device presents. `mBuffers` is the leading element of a C
+    /// flexible array whose true length is `mNumberBuffers`, so this needs
+    /// storage sized for two `AudioBuffer`s, not just
+    /// `sizeof(AudioBufferList)`.
+    private func makeTwoBufferInputList(frames: Int, fill: Float) -> UnsafeMutablePointer<AudioBufferList> {
+        let byteSize = MemoryLayout<AudioBufferList>.stride + MemoryLayout<AudioBuffer>.stride
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: byteSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        list.pointee.mNumberBuffers = 2
+        withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
+            for i in 0..<2 {
+                let data = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+                data.initialize(repeating: fill, count: frames)
+                firstBuffer[i] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: UInt32(frames * MemoryLayout<Float>.size),
+                    mData: UnsafeMutableRawPointer(data))
+            }
+        }
+        return list
+    }
+
+    private func freeTwoBufferInputList(_ list: UnsafeMutablePointer<AudioBufferList>) {
+        withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
+            for i in 0..<2 {
+                if let data = firstBuffer[i].mData {
+                    let typed = data.assumingMemoryBound(to: Float.self)
+                    typed.deinitialize(count: Int(firstBuffer[i].mDataByteSize) / MemoryLayout<Float>.size)
+                    typed.deallocate()
+                }
+            }
+        }
+        UnsafeMutableRawPointer(list).deallocate()
+    }
+
+    /// A single-buffer `AudioBufferList` whose `mData` is `nil` — CoreAudio
+    /// is documented to allow this for a buffer that is temporarily
+    /// unavailable.
+    private func makeInputListWithNilData(channels: Int,
+                                          frames: Int) -> UnsafeMutablePointer<AudioBufferList> {
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: MemoryLayout<AudioBufferList>.stride,
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+        let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        list.pointee.mNumberBuffers = 1
+        list.pointee.mBuffers = AudioBuffer(
+            mNumberChannels: UInt32(channels),
+            mDataByteSize: UInt32(frames * channels * MemoryLayout<Float>.size),
+            mData: nil)
+        return list
+    }
+
+    private func freeInputListStructOnly(_ list: UnsafeMutablePointer<AudioBufferList>) {
         UnsafeMutableRawPointer(list).deallocate()
     }
 
@@ -138,33 +217,33 @@ final class MicCaptureTests: XCTestCase {
         Array(UnsafeBufferPointer(start: state.pointee.storage, count: state.pointee.capacityFrames))
     }
 
-    // MARK: - Construction / teardown
+    // MARK: - Construction / teardown (via the test-only, unverified initializer)
 
-    func testInitDoesNotThrowAndSetsCapacityFrames() throws {
-        let mic = try MicCapture(device: fakeDevice(), sampleRate: 44100, capacitySeconds: 1.5)
+    func testUnverifiedInitSetsCapacityFrames() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice(), sampleRate: 44100, capacitySeconds: 1.5)
         XCTAssertEqual(mic.capacityFrames, 66150)
     }
 
-    func testInitStoresSampleRate() throws {
-        let mic = try MicCapture(device: fakeDevice(), sampleRate: 48000, capacitySeconds: 1.0)
+    func testUnverifiedInitStoresSampleRate() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice(), sampleRate: 48000, capacitySeconds: 1.0)
         XCTAssertEqual(mic.sampleRate, 48000)
     }
 
-    func testInitAcceptsDefaults() throws {
+    func testUnverifiedInitAcceptsDefaults() {
         // sampleRate defaults to 44100, capacitySeconds to 1.5, per the
         // brief's exact signature: 44100 * 1.5 = 66150.
-        let mic = try MicCapture(device: fakeDevice())
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         XCTAssertEqual(mic.capacityFrames, 66150)
     }
 
-    func testDeinitWithoutStartDoesNotCrash() throws {
-        var mic: MicCapture? = try MicCapture(device: fakeDevice())
+    func testDeinitWithoutStartDoesNotCrash() {
+        var mic: MicCapture? = MicCapture(unverifiedDevice: fakeDevice())
         mic = nil
         XCTAssertNil(mic)
     }
 
-    func testStopBeforeStartIsANoOp() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testStopBeforeStartIsANoOp() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         // procID is nil the whole time here, so this never calls into
         // CoreAudio at all (see the `if let procID` gate in MicCapture.stop()).
         mic.stop()
@@ -172,55 +251,82 @@ final class MicCaptureTests: XCTestCase {
         XCTAssertFalse(mic.isCapturing)
     }
 
+    // MARK: - I3: the public initializer's new sample-rate verification
+
+    /// Proves the fix for I3 (Task 7 review): the public initializer now
+    /// sets and verifies the device's nominal sample rate before doing
+    /// anything else, exactly like `PassthroughEngine.init`. A device ID
+    /// that cannot be described by the HAL can never converge, so this must
+    /// throw `sampleRateDidNotConverge` rather than silently succeed with an
+    /// unverified rate — the failure mode that would otherwise inflate every
+    /// downstream latency figure by however far the mic's real rate differs
+    /// from 44100 Hz, silently. Runs the real polling loop
+    /// (`waitForSampleRateConvergence`'s default 20 attempts x 50ms), so this
+    /// test takes about a second — that cost is inherent to testing the real
+    /// convergence-failure path hardware-free, not a bug in the test.
+    func testInitThrowsSampleRateDidNotConvergeForUnreachableDevice() {
+        let device = fakeDevice()
+        XCTAssertThrowsError(try MicCapture(device: device)) { error in
+            guard case let EngineError.sampleRateDidNotConverge(name, requested, observed) = error else {
+                XCTFail("expected sampleRateDidNotConverge, got \(error)")
+                return
+            }
+            XCTAssertEqual(name, device.name)
+            XCTAssertEqual(requested, 44100)
+            XCTAssertEqual(observed, 0,
+                           "an undescribable device ID reads back as 0 Hz on every poll")
+        }
+    }
+
     // MARK: - capacityFrames arithmetic
 
-    func testCapacityFramesTruncatesToWholeFrames() throws {
+    func testCapacityFramesTruncatesToWholeFrames() {
         // 44100 * (1.0 / 100) = 441.0 exactly, but pick a case that does not
         // land on an integer to confirm truncation, not rounding.
-        let mic = try MicCapture(device: fakeDevice(), sampleRate: 44100, capacitySeconds: 0.00003)
+        let mic = MicCapture(unverifiedDevice: fakeDevice(), sampleRate: 44100, capacitySeconds: 0.00003)
         XCTAssertEqual(mic.capacityFrames, Int(44100 * 0.00003))
         XCTAssertEqual(mic.capacityFrames, 1)  // 1.323 truncates to 1
     }
 
-    func testCapacityFramesForVariousSampleRatesAndDurations() throws {
+    func testCapacityFramesForVariousSampleRatesAndDurations() {
         let cases: [(rate: Double, seconds: Double, expected: Int)] = [
             (44100, 1.5, 66150),
             (48000, 2.0, 96000),
             (44100, 1.0, 44100),
         ]
         for c in cases {
-            let mic = try MicCapture(device: fakeDevice(), sampleRate: c.rate, capacitySeconds: c.seconds)
+            let mic = MicCapture(unverifiedDevice: fakeDevice(), sampleRate: c.rate, capacitySeconds: c.seconds)
             XCTAssertEqual(mic.capacityFrames, c.expected)
         }
     }
 
     // MARK: - Atomic-backed accessors: initial values
 
-    func testIsCapturingStartsFalse() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testIsCapturingStartsFalse() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         XCTAssertFalse(mic.isCapturing)
     }
 
-    func testStartHostTimeStartsAtZero() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testStartHostTimeStartsAtZero() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         XCTAssertEqual(mic.startHostTime, 0)
     }
 
-    func testCapturedFramesStartsAtZero() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testCapturedFramesStartsAtZero() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         XCTAssertEqual(mic.capturedFrames, 0)
     }
 
     // MARK: - beginCapture() at the class level
 
-    func testBeginCaptureSetsIsCapturingTrue() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testBeginCaptureSetsIsCapturingTrue() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         mic.beginCapture()
         XCTAssertTrue(mic.isCapturing)
     }
 
-    func testBeginCaptureResetsStartHostTimeAndCapturedFrames() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testBeginCaptureResetsStartHostTimeAndCapturedFrames() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         mic.beginCapture()
         // With no IOProc ever running, nothing advances these past their
         // reset values — but beginCapture() must not itself leave stale
@@ -229,8 +335,8 @@ final class MicCaptureTests: XCTestCase {
         XCTAssertEqual(mic.capturedFrames, 0)
     }
 
-    func testBeginCaptureIsSafeToCallRepeatedlyWithoutHardware() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testBeginCaptureIsSafeToCallRepeatedlyWithoutHardware() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         mic.beginCapture()
         mic.beginCapture()
         mic.beginCapture()
@@ -240,14 +346,14 @@ final class MicCaptureTests: XCTestCase {
 
     // MARK: - withCapturedSamples: borrowing contract in the only reachable (empty) state
 
-    func testWithCapturedSamplesReportsZeroFramesBeforeAnyCapture() throws {
-        let mic = try MicCapture(device: fakeDevice(), sampleRate: 44100, capacitySeconds: 1.0)
+    func testWithCapturedSamplesReportsZeroFramesBeforeAnyCapture() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice(), sampleRate: 44100, capacitySeconds: 1.0)
         let count = mic.withCapturedSamples { _, count in count }
         XCTAssertEqual(count, 0, "capturedFrames is 0 until an IOProc actually writes samples")
     }
 
-    func testWithCapturedSamplesExposesTheZeroInitializedStorage() throws {
-        let mic = try MicCapture(device: fakeDevice(), sampleRate: 44100, capacitySeconds: 1.0)
+    func testWithCapturedSamplesExposesTheZeroInitializedStorage() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice(), sampleRate: 44100, capacitySeconds: 1.0)
         // capturedFrames is 0, but the underlying storage itself was
         // zero-initialized at construction — read a few samples through the
         // pointer directly to confirm the pointer that comes back is real,
@@ -258,8 +364,8 @@ final class MicCaptureTests: XCTestCase {
         XCTAssertEqual(firstFive, [0, 0, 0, 0, 0])
     }
 
-    func testWithCapturedSamplesForwardsGenericReturnValue() throws {
-        let mic = try MicCapture(device: fakeDevice())
+    func testWithCapturedSamplesForwardsGenericReturnValue() {
+        let mic = MicCapture(unverifiedDevice: fakeDevice())
         struct Marker: Equatable { let value: Int }
         let result = mic.withCapturedSamples { _, _ in Marker(value: 42) }
         XCTAssertEqual(result, Marker(value: 42))
@@ -420,6 +526,124 @@ final class MicCaptureTests: XCTestCase {
         XCTAssertEqual(status2, noErr)
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.startHostTime), 55)
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.writeIndex), 4)
+    }
+
+    // MARK: - micCaptureProc: guard / early-return paths (I2, M3)
+
+    /// With no `clientData` there is no state to consult at all — nothing to
+    /// assert beyond "did not crash", which is what completing this test
+    /// (and the rest of the suite) demonstrates.
+    func testProcDoesNothingWhenClientDataIsNil() {
+        let input = makeInputList(channels: 2, samples: [9, 9, 9, 9])
+        let output = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeInputList(input)
+            freeUnusedBufferList(output)
+            freeTimeStamp(ts)
+        }
+
+        let status = micCaptureProc(0, ts, input, ts, output, ts, nil)
+
+        XCTAssertEqual(status, noErr)
+    }
+
+    /// M3: a deinterleaved (multi-buffer) input device. Nothing is played
+    /// from a capture path, so (unlike `clickSourceProc`'s I1) there is no
+    /// silencing concern — this just proves state is left untouched rather
+    /// than reading (and mis-copying) only the first of several buffers.
+    func testProcLeavesStateUntouchedOnMultiBufferInputList() {
+        let state = makeCaptureState(capacityFrames: 8)
+        rt_atomic_store_release(state.pointee.capturing, 1)
+        let input = makeTwoBufferInputList(frames: 4, fill: 9)
+        let output = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeCaptureState(state)
+            freeTwoBufferInputList(input)
+            freeUnusedBufferList(output)
+            freeTimeStamp(ts)
+        }
+
+        let status = micCaptureProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.writeIndex), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.startHostTime), 0)
+        XCTAssertEqual(storageContents(state), [Float](repeating: 0, count: 8))
+    }
+
+    /// M3: `mNumberBuffers == 0`, a distinct edge of the same guard as the
+    /// multi-buffer case above.
+    func testProcDoesNothingWhenBufferCountIsZero() {
+        let state = makeCaptureState(capacityFrames: 8)
+        rt_atomic_store_release(state.pointee.capturing, 1)
+        let input = makeUnusedBufferList()  // zero-initialized: mNumberBuffers == 0
+        let output = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeCaptureState(state)
+            freeUnusedBufferList(input)
+            freeUnusedBufferList(output)
+            freeTimeStamp(ts)
+        }
+
+        let status = micCaptureProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.writeIndex), 0)
+        XCTAssertEqual(storageContents(state), [Float](repeating: 0, count: 8))
+    }
+
+    /// M3: `mData == nil` on an otherwise well-formed single-buffer list —
+    /// CoreAudio is documented to allow a temporarily-unavailable buffer.
+    func testProcDoesNothingWhenDataIsNil() {
+        let state = makeCaptureState(capacityFrames: 8)
+        rt_atomic_store_release(state.pointee.capturing, 1)
+        let input = makeInputListWithNilData(channels: 2, frames: 4)
+        let output = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeCaptureState(state)
+            freeInputListStructOnly(input)
+            freeUnusedBufferList(output)
+            freeTimeStamp(ts)
+        }
+
+        let status = micCaptureProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.writeIndex), 0)
+        XCTAssertEqual(storageContents(state), [Float](repeating: 0, count: 8))
+    }
+
+    /// I2: `mNumberChannels == 0` on an otherwise well-formed buffer. Swift
+    /// integer division by zero is a hard trap, not a NaN — pre-fix, this
+    /// exact test would crash the entire test process rather than fail an
+    /// assertion (there is no way to assert-catch a Swift trap in-process;
+    /// the fact that this test, and the whole suite, completes normally is
+    /// itself part of what proves the guard is in place).
+    func testProcDoesNotTrapWhenChannelsIsZero() {
+        let state = makeCaptureState(capacityFrames: 8)
+        rt_atomic_store_release(state.pointee.capturing, 1)
+        let input = makeInputList(channels: 0, samples: [])
+        let output = makeUnusedBufferList()
+        let ts = makeTimeStamp(hostTime: 1, valid: true)
+        defer {
+            freeCaptureState(state)
+            freeInputList(input)
+            freeUnusedBufferList(output)
+            freeTimeStamp(ts)
+        }
+
+        let status = micCaptureProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
+
+        XCTAssertEqual(status, noErr)
+        // The absence of a crash here (and of the whole suite) is the
+        // assertion. State must still be untouched.
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.writeIndex), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.startHostTime), 0)
+        XCTAssertEqual(rt_atomic_load_acquire(state.pointee.capturing), 1)
     }
 
     // MARK: - Real-time safety of the rewritten copy loop (Deviation 1)

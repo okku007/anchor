@@ -113,8 +113,14 @@ let passthroughInputProc: AudioDeviceIOProc = {
 /// flexible array whose true length is `mNumberBuffers`; walking it via a
 /// pointer to that leading element (rather than a Swift collection wrapper)
 /// keeps this real-time safe. No allocation, no ARC.
+///
+/// `internal` rather than `private` (Task 7 review fix, I1): originally
+/// reachable only from `passthroughOutputProc`'s channel-mismatch path below,
+/// it is now also called from `clickSourceProc` (`ClickSource.swift`) on its
+/// own early-return paths, for the identical reason — an unwritten output
+/// buffer plays whatever stale bytes the HAL already had into someone's ears.
 @inline(__always)
-private func silenceAllBuffers(_ list: UnsafeMutablePointer<AudioBufferList>) {
+func silenceAllBuffers(_ list: UnsafeMutablePointer<AudioBufferList>) {
     let count = Int(list.pointee.mNumberBuffers)
     withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
         // `while`, not `for i in 0..<count`: Range<Int> iteration allocates
@@ -174,11 +180,17 @@ let passthroughOutputProc: AudioDeviceIOProc = {
 /// start at the old rate with no visible symptom, so `PassthroughEngine.init`
 /// calls this and fails loudly instead of guessing. Main-thread-only setup
 /// code; never reachable from an IOProc.
-private func waitForSampleRateConvergence(_ id: AudioObjectID,
-                                          scope: AudioObjectPropertyScope,
-                                          expected: Double,
-                                          attempts: Int = 20,
-                                          pollInterval: TimeInterval = 0.05) -> Double {
+///
+/// `internal` rather than `private` (Task 7 review fix, I3): also used by
+/// `ClickSource.init`/`MicCapture.init`, which previously had no equivalent
+/// check at all — a mic or emitter left running at whatever rate it already
+/// happened to be at would silently corrupt every downstream sample-offset-
+/// to-seconds conversion (see `HostTime.ticksPerFrame`).
+func waitForSampleRateConvergence(_ id: AudioObjectID,
+                                  scope: AudioObjectPropertyScope,
+                                  expected: Double,
+                                  attempts: Int = 20,
+                                  pollInterval: TimeInterval = 0.05) -> Double {
     var observed: Double = 0
     for _ in 0..<attempts {
         observed = DeviceDiscovery.describe(id: id, scope: scope)?.nominalSampleRate ?? 0

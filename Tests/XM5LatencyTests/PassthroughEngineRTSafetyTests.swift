@@ -8,18 +8,21 @@ import XCTest
 /// buffers with `while i < count`, not `for i in 0..<count`, because
 /// `Range<Int>` iteration allocates under an unoptimized (`-Onone`, i.e.
 /// debug/test) build, and that function runs on the real-time thread via
-/// `passthroughOutputProc`. `swift run` builds debug, so the buggy form was
-/// live in exactly the configuration the CLI uses.
+/// `passthroughOutputProc` (and, as of the Task 7 review fix (I1),
+/// `clickSourceProc` in `ClickSource.swift` too). `swift run` builds debug,
+/// so the buggy form was live in exactly the configuration the CLI uses.
 ///
-/// `silenceAllBuffers` itself is `private` and stays that way — widening its
-/// access just to reach it from a test would trade away a real design
-/// property (it is meant to be reachable only from `passthroughOutputProc`'s
-/// channel-mismatch path) for the sake of the test. So this file tests the
-/// *rule* instead of the private function: `zeroWhile` below is a
-/// byte-for-byte copy of `silenceAllBuffers`'s body, run against a genuine
-/// multi-buffer `AudioBufferList` (matching the flexible-array layout
-/// `silenceAllBuffers`'s own doc comment describes) on a thread marked
-/// real-time via the trap from `RTTrapTests.swift`.
+/// `silenceAllBuffers` was `private` when this file was written, reachable
+/// only from `passthroughOutputProc`'s channel-mismatch path, which is why
+/// this file tests the *rule* instead of calling the function directly:
+/// `zeroWhile` below is a byte-for-byte copy of `silenceAllBuffers`'s body,
+/// run against a genuine multi-buffer `AudioBufferList` (matching the
+/// flexible-array layout `silenceAllBuffers`'s own doc comment describes) on
+/// a thread marked real-time via the trap from `RTTrapTests.swift`. The
+/// Task 7 review fix made it `internal` instead, so `clickSourceProc` could
+/// call it too — access level no longer forces the copy — but the copy is
+/// kept here regardless: it isolates this specific regression test from
+/// whatever `silenceAllBuffers`'s callers become in the future.
 ///
 /// Two design decisions carry this test, both learned the hard way:
 ///

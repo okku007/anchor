@@ -16,14 +16,34 @@ public struct ClickState {
 let clickSourceProc: AudioDeviceIOProc = {
     _, _, _, _, outOutputData, inOutputTime, clientData in
 
-    guard let clientData else { return noErr }
+    guard let clientData else {
+        // No state to consult, but the output buffer is still ours to fill —
+        // never leave whatever stale bytes the HAL had in it playing into
+        // BlackHole and on to the XM5. Same fix as passthroughOutputProc's
+        // channel-mismatch path (Task 7 review fix, I1).
+        silenceAllBuffers(outOutputData)
+        return noErr
+    }
     rt_trap_mark_current_thread_realtime()
     let state = clientData.assumingMemoryBound(to: ClickState.self)
 
     let list = outOutputData.pointee
-    guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else { return noErr }
+    guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else {
+        // Also covers a deinterleaved (multi-buffer) device: the chirp is
+        // never written for such a device either way, so silence rather than
+        // emit stale bytes (Task 7 review fix, I1).
+        silenceAllBuffers(outOutputData)
+        return noErr
+    }
 
     let channels = Int(list.mBuffers.mNumberChannels)
+    guard channels > 0 else {
+        // Swift integer division by zero is a hard trap, not a NaN — a
+        // buffer reporting 0 channels would otherwise kill the process from
+        // this real-time thread (Task 7 review fix, I2).
+        silenceAllBuffers(outOutputData)
+        return noErr
+    }
     let byteCount = Int(list.mBuffers.mDataByteSize)
     let frames = byteCount / (channels * MemoryLayout<Float>.size)
     let destination = data.assumingMemoryBound(to: Float.self)
@@ -47,9 +67,14 @@ let clickSourceProc: AudioDeviceIOProc = {
     // Range<Int> iteration allocates under an unoptimized (-Onone) build, and
     // this proc runs on the real-time thread. See silenceAllBuffers in
     // PassthroughEngine.swift for the same pattern and the measurement behind it.
+    // `chirp` is hoisted out of the loop (Task 7 review fix, M7): reaching it
+    // via `state.pointee.chirp` inside the loop re-reads the whole 6-field
+    // struct on every iteration for no reason — these are the hottest lines
+    // in the project.
+    let chirp = state.pointee.chirp
     var frame = 0
     while frame < count {
-        let sample = state.pointee.chirp[position + frame]
+        let sample = chirp[position + frame]
         var channel = 0
         while channel < channels {
             destination[frame * channels + channel] = sample
@@ -79,9 +104,52 @@ public final class ClickSource {
     public init(device: AudioDeviceInfo,
                 sampleRate: Double = 44100,
                 chirp: [Float]) throws {
+        // An empty chirp makes chirpFrames == 0, so `position >= chirpFrames`
+        // holds on every callback: firedCount would increment once per buffer
+        // forever, and emitHostTime would be re-stamped every time armed is
+        // set. Chirp.generate already guards the same class of degenerate
+        // input (Task 7 review fix, M5).
+        precondition(!chirp.isEmpty, "chirp must not be empty")
         self.device = device
         self.chirpFrames = chirp.count
 
+        // The whole measurement chain assumes every device involved runs at
+        // `sampleRate` — this project's global 44100 Hz constraint. Without
+        // setting and confirming it here, an emitter left running at
+        // whatever rate BlackHole already happened to be at would silently
+        // corrupt every downstream sample-offset-to-seconds conversion.
+        // Mirrors PassthroughEngine.init's identical pattern for its own two
+        // devices (Task 7 review fix, I3). Setting a rate the device already
+        // reports returns on the first poll, at negligible cost.
+        DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+        let observedRate = waitForSampleRateConvergence(
+            device.id, scope: kAudioObjectPropertyScopeOutput, expected: sampleRate)
+        guard observedRate == sampleRate else {
+            throw EngineError.sampleRateDidNotConverge(
+                device.name, requested: sampleRate, observed: observedRate)
+        }
+
+        statePointer = ClickSource.allocateState(chirp: chirp)
+    }
+
+    /// Test-only construction path that skips the sample-rate set/verify step
+    /// above entirely — no CoreAudio call of any kind. `internal`, so it is
+    /// invisible outside the `XM5Latency` module: in particular the
+    /// `xm5-latency` executable target only ever sees `public` API, so this
+    /// is unreachable from any real orchestration code and reachable only
+    /// via `@testable import` (or another file inside this module, which
+    /// must never use it either). Exists solely so hardware-free tests can
+    /// exercise `fire()`, `stop()`, and the atomic accessors against a real
+    /// instance without opening a device. Every real caller must go through
+    /// the throwing public initializer above, which always verifies.
+    internal init(unverifiedDevice device: AudioDeviceInfo, chirp: [Float]) {
+        precondition(!chirp.isEmpty, "chirp must not be empty")
+        self.device = device
+        self.chirpFrames = chirp.count
+        statePointer = ClickSource.allocateState(chirp: chirp)
+    }
+
+    private static func allocateState(chirp: [Float]) -> UnsafeMutablePointer<ClickState> {
         let buffer = UnsafeMutablePointer<Float>.allocate(capacity: chirp.count)
         buffer.initialize(from: chirp, count: chirp.count)
 
@@ -96,8 +164,9 @@ public final class ClickSource {
             emitHostTime: rt_atomic_alloc(0),
             firedCount: rt_atomic_alloc(0)
         )
-        statePointer = UnsafeMutablePointer<ClickState>.allocate(capacity: 1)
-        statePointer.initialize(to: state)
+        let pointer = UnsafeMutablePointer<ClickState>.allocate(capacity: 1)
+        pointer.initialize(to: state)
+        return pointer
     }
 
     deinit {
