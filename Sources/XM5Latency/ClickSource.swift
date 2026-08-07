@@ -1,0 +1,166 @@
+import CoreAudio
+import Darwin
+import RTPrimitives
+
+/// Audio-thread state for the chirp emitter. POD only.
+public struct ClickState {
+    public let chirp: UnsafeMutablePointer<Float>
+    public let chirpFrames: Int
+    /// Read and written only by the audio thread, so a plain cell is correct.
+    public let position: UnsafeMutablePointer<Int>
+    public let armed: OpaquePointer
+    public let emitHostTime: OpaquePointer
+    public let firedCount: OpaquePointer
+}
+
+let clickSourceProc: AudioDeviceIOProc = {
+    _, _, _, _, outOutputData, inOutputTime, clientData in
+
+    guard let clientData else { return noErr }
+    rt_trap_mark_current_thread_realtime()
+    let state = clientData.assumingMemoryBound(to: ClickState.self)
+
+    let list = outOutputData.pointee
+    guard list.mNumberBuffers == 1, let data = list.mBuffers.mData else { return noErr }
+
+    let channels = Int(list.mBuffers.mNumberChannels)
+    let byteCount = Int(list.mBuffers.mDataByteSize)
+    let frames = byteCount / (channels * MemoryLayout<Float>.size)
+    let destination = data.assumingMemoryBound(to: Float.self)
+    memset(destination, 0, byteCount)
+
+    var position = state.pointee.position.pointee
+
+    if position == 0 {
+        guard rt_atomic_load_acquire(state.pointee.armed) != 0 else { return noErr }
+        // The chirp always begins at frame 0 of a buffer, so this buffer's
+        // presentation time IS the emit time. Starting mid-buffer would work
+        // too but would require offset arithmetic for no benefit.
+        let timestamp = inOutputTime.pointee
+        guard timestamp.mFlags.contains(.hostTimeValid) else { return noErr }
+        rt_atomic_store_release(state.pointee.emitHostTime, timestamp.mHostTime)
+        rt_atomic_store_release(state.pointee.armed, 0)
+    }
+
+    let count = min(frames, state.pointee.chirpFrames - position)
+    // `while`, not `for frame in 0..<count` / `for channel in 0..<channels`:
+    // Range<Int> iteration allocates under an unoptimized (-Onone) build, and
+    // this proc runs on the real-time thread. See silenceAllBuffers in
+    // PassthroughEngine.swift for the same pattern and the measurement behind it.
+    var frame = 0
+    while frame < count {
+        let sample = state.pointee.chirp[position + frame]
+        var channel = 0
+        while channel < channels {
+            destination[frame * channels + channel] = sample
+            channel += 1
+        }
+        frame += 1
+    }
+
+    position += count
+    if position >= state.pointee.chirpFrames {
+        position = 0
+        rt_atomic_add_relaxed(state.pointee.firedCount, 1)
+    }
+    state.pointee.position.pointee = position
+    return noErr
+}
+
+/// Main thread only.
+public final class ClickSource {
+
+    private let device: AudioDeviceInfo
+    private let statePointer: UnsafeMutablePointer<ClickState>
+    private var procID: AudioDeviceIOProcID?
+    private var running = false
+    public let chirpFrames: Int
+
+    public init(device: AudioDeviceInfo,
+                sampleRate: Double = 44100,
+                chirp: [Float]) throws {
+        self.device = device
+        self.chirpFrames = chirp.count
+
+        let buffer = UnsafeMutablePointer<Float>.allocate(capacity: chirp.count)
+        buffer.initialize(from: chirp, count: chirp.count)
+
+        let position = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+        position.initialize(to: 0)
+
+        let state = ClickState(
+            chirp: buffer,
+            chirpFrames: chirp.count,
+            position: position,
+            armed: rt_atomic_alloc(0),
+            emitHostTime: rt_atomic_alloc(0),
+            firedCount: rt_atomic_alloc(0)
+        )
+        statePointer = UnsafeMutablePointer<ClickState>.allocate(capacity: 1)
+        statePointer.initialize(to: state)
+    }
+
+    deinit {
+        stop()
+        let state = statePointer.pointee
+        state.chirp.deinitialize(count: state.chirpFrames)
+        state.chirp.deallocate()
+        state.position.deinitialize(count: 1)
+        state.position.deallocate()
+        rt_atomic_free(state.armed)
+        rt_atomic_free(state.emitHostTime)
+        rt_atomic_free(state.firedCount)
+        statePointer.deinitialize(count: 1)
+        statePointer.deallocate()
+    }
+
+    public func start() throws {
+        guard !running else { return }
+        var status = AudioDeviceCreateIOProcID(device.id, clickSourceProc,
+                                               UnsafeMutableRawPointer(statePointer), &procID)
+        guard status == noErr else {
+            stop()
+            throw EngineError.coreAudio("AudioDeviceCreateIOProcID(click)", status)
+        }
+        status = AudioDeviceStart(device.id, procID)
+        guard status == noErr else {
+            stop()
+            throw EngineError.coreAudio("AudioDeviceStart(click)", status)
+        }
+        running = true
+    }
+
+    /// Stops and destroys whatever IOProc currently exists, regardless of
+    /// `running`. Gated on `procID` being non-nil rather than on `running` so
+    /// it is safe to call from `start()`'s failure paths (where the proc can
+    /// be created — or even actively running — before `running` is ever set
+    /// `true`) as well as from `deinit`. Idempotent: once `procID` is nil,
+    /// repeat calls no-op. `AudioDeviceStop` is documented to block until the
+    /// HAL guarantees the proc will not run again, which is what makes
+    /// freeing `statePointer` in `deinit` right after this call sound.
+    public func stop() {
+        if let procID {
+            AudioDeviceStop(device.id, procID)
+            AudioDeviceDestroyIOProcID(device.id, procID)
+            self.procID = nil
+        }
+        running = false
+    }
+
+    /// Requests one chirp at the next buffer boundary. Clears the previous
+    /// emit timestamp so a stale value can never be mistaken for a fresh one.
+    public func fire() {
+        rt_atomic_store_release(statePointer.pointee.emitHostTime, 0)
+        rt_atomic_store_release(statePointer.pointee.armed, 1)
+    }
+
+    /// Host time at which the most recent chirp began, or 0 if none has gone
+    /// out since `fire()`.
+    public var emitHostTime: UInt64 {
+        rt_atomic_load_acquire(statePointer.pointee.emitHostTime)
+    }
+
+    public var firedCount: UInt64 {
+        rt_atomic_load_acquire(statePointer.pointee.firedCount)
+    }
+}
