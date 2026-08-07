@@ -91,6 +91,13 @@ func runPassthrough(_ arguments: [String]) {
         """)
         if trapEnabled {
             print("RT violations:     \(engine.safetyViolations)")
+            if engine.safetyTrapOverflowed {
+                print("""
+                WARNING: RT thread table overflowed — more real-time threads were \
+                marked than the trap can track. The violation count above may be an \
+                undercount and must not be read as a clean pass.
+                """)
+            }
         }
     } catch {
         print(error)

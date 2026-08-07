@@ -194,6 +194,14 @@ public final class PassthroughEngine {
     private var inputProcID: AudioDeviceIOProcID?
     private var outputProcID: AudioDeviceIOProcID?
     private var running = false
+    /// Set once by `installSafetyTrap()`. The real-time safety trap is a
+    /// single process-wide global (one `malloc_logger`), so `stop()` and
+    /// `start()` below consult this rather than touching it unconditionally
+    /// — an engine that never armed the trap must never disarm a different
+    /// engine's, and an engine that did arm it must re-arm on every `start()`
+    /// rather than leave it disarmed (and its counter reading stale) after
+    /// the first `stop()`.
+    private var trapArmed = false
 
     public init(input: AudioDeviceInfo,
                 output: AudioDeviceInfo,
@@ -261,9 +269,14 @@ public final class PassthroughEngine {
         statePointer.deallocate()
     }
 
-    /// Arms the real-time safety trap for the lifetime of this engine.
-    /// Main thread only.
+    /// Arms the real-time safety trap for the lifetime of this engine: marks
+    /// this engine as the trap's owner (see `trapArmed`), resets the counter
+    /// and thread table, and installs the hook. Call before `start()`. Every
+    /// subsequent `start()` re-installs (idempotent) and every `stop()`
+    /// uninstalls, so a start/stop/start cycle keeps measuring rather than
+    /// silently freezing at the first run's count. Main thread only.
     public func installSafetyTrap() {
+        trapArmed = true
         rt_trap_reset()
         rt_trap_install()
     }
@@ -272,8 +285,16 @@ public final class PassthroughEngine {
         rt_trap_violation_count()
     }
 
+    /// True if the real-time thread table overflowed while this trap was
+    /// armed — see `rt_trap_overflowed()`. When true, `safetyViolations` may
+    /// be an undercount and must not be reported as a clean pass.
+    public var safetyTrapOverflowed: Bool {
+        rt_trap_overflowed()
+    }
+
     public func start() throws {
         guard !running else { return }
+        if trapArmed { rt_trap_install() }
         let context = UnsafeMutableRawPointer(statePointer)
 
         var status = AudioDeviceCreateIOProcID(input.id, passthroughInputProc,
@@ -314,7 +335,7 @@ public final class PassthroughEngine {
     /// is ever set `true`) as well as from `deinit`. Idempotent: once both IDs
     /// are nil, repeat calls no-op.
     public func stop() {
-        rt_trap_uninstall()
+        if trapArmed { rt_trap_uninstall() }
         if let inputProcID {
             AudioDeviceStop(input.id, inputProcID)
             AudioDeviceDestroyIOProcID(input.id, inputProcID)

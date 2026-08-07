@@ -29,10 +29,22 @@ void     rt_trap_install(void);
 void     rt_trap_uninstall(void);
 
 /// Registers the calling thread as real-time. Idempotent and allocation-free;
-/// safe to call at the top of every IOProc invocation. Up to 8 threads.
+/// safe to call at the top of every IOProc invocation. Up to 8 threads; past
+/// that, further distinct threads go untracked and rt_trap_overflowed()
+/// latches true. See rt_trap_overflowed().
 void     rt_trap_mark_current_thread_realtime(void);
 
 uint32_t rt_trap_violation_count(void);
+
+/// True if more than the fixed-size thread table's capacity (8) has called
+/// rt_trap_mark_current_thread_realtime() since the last rt_trap_reset().
+/// A true result means at least one real-time thread went untracked, so
+/// rt_trap_violation_count() may undercount: a zero reading must not be
+/// reported as a clean pass while this is true.
+bool     rt_trap_overflowed(void);
+
+/// Zeroes the violation counter, clears the marked-thread table, and clears
+/// the overflow flag. Main thread only.
 void     rt_trap_reset(void);
 
 #endif /* RT_PRIMITIVES_H */
