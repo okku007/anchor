@@ -117,11 +117,15 @@ let passthroughInputProc: AudioDeviceIOProc = {
 private func silenceAllBuffers(_ list: UnsafeMutablePointer<AudioBufferList>) {
     let count = Int(list.pointee.mNumberBuffers)
     withUnsafeMutablePointer(to: &list.pointee.mBuffers) { firstBuffer in
-        for i in 0..<count {
+        // `while`, not `for i in 0..<count`: Range<Int> iteration allocates
+        // under -Onone, and this function runs on the real-time thread.
+        var i = 0
+        while i < count {
             let buffer = firstBuffer[i]
             if let data = buffer.mData {
                 memset(data, 0, Int(buffer.mDataByteSize))
             }
+            i += 1
         }
     }
 }
