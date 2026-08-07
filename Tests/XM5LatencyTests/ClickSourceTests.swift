@@ -204,6 +204,31 @@ final class ClickSourceTests: XCTestCase {
         UnsafeMutableRawPointer(pointer).deallocate()
     }
 
+    /// A pathological-but-real-world-representable buffer: `mNumberChannels
+    /// == 0` (the condition the I2 guard exists to survive) alongside a
+    /// **non-zero** `mDataByteSize` and prefilled, non-nil `mData` —
+    /// deliberately decoupled from `makeBufferList`'s `frames * channels`
+    /// sizing, which collapses to a zero-byte buffer at `channels == 0` and
+    /// so can never exercise the silencing path (Task 7 review round 2,
+    /// NEW-2). Reusable with `freeBufferList`/`interleaved` since both size
+    /// off `mDataByteSize`, not `mNumberChannels`.
+    private func makeZeroChannelNonEmptyBufferList(byteCount: Int,
+                                                   fill: Float) -> UnsafeMutablePointer<AudioBufferList> {
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: MemoryLayout<AudioBufferList>.stride,
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+        let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        list.pointee.mNumberBuffers = 1
+        let floatCount = byteCount / MemoryLayout<Float>.size
+        let data = UnsafeMutablePointer<Float>.allocate(capacity: floatCount)
+        data.initialize(repeating: fill, count: floatCount)
+        list.pointee.mBuffers = AudioBuffer(
+            mNumberChannels: 0,
+            mDataByteSize: UInt32(byteCount),
+            mData: UnsafeMutableRawPointer(data))
+        return list
+    }
+
     private func interleaved(_ list: UnsafeMutablePointer<AudioBufferList>) -> [Float] {
         let buffer = list.pointee.mBuffers
         let data = buffer.mData!.assumingMemoryBound(to: Float.self)
@@ -549,12 +574,20 @@ final class ClickSourceTests: XCTestCase {
     /// exact test would crash the entire test process rather than fail an
     /// assertion (there is no way to assert-catch a Swift trap in-process;
     /// the fact that this test, and the whole suite, completes normally is
-    /// itself part of what proves the guard is in place). Also verifies I1's
-    /// silencing extends to this guard.
+    /// itself part of what proves the guard is in place).
+    ///
+    /// The fixture uses `makeZeroChannelNonEmptyBufferList`, not
+    /// `makeBufferList(channels: 0)`: the latter's `sampleCount = frames *
+    /// channels` collapses to a zero-byte buffer at `channels == 0`, so
+    /// `silenceAllBuffers` would memset zero bytes and there would be
+    /// nothing to read back — a silencing claim the test could not actually
+    /// earn (Task 7 review round 2, NEW-2). Giving the fixture a non-zero
+    /// `mDataByteSize` and prefilled data makes this genuinely verify that
+    /// I1's silencing extends to this guard, matching the test's name.
     func testProcSilencesOutputAndDoesNotTrapWhenChannelsIsZero() {
         let state = makeClickState(chirp: [1, 1, 1])
         rt_atomic_store_release(state.pointee.armed, 1)
-        let output = makeBufferList(frames: 4, channels: 0, fill: 0.5)
+        let output = makeZeroChannelNonEmptyBufferList(byteCount: 16, fill: 0.5)
         let input = makeUnusedBufferList()
         let ts = makeTimeStamp(hostTime: 1, valid: true)
         defer {
@@ -567,9 +600,8 @@ final class ClickSourceTests: XCTestCase {
         let status = clickSourceProc(0, ts, input, ts, output, ts, UnsafeMutableRawPointer(state))
 
         XCTAssertEqual(status, noErr)
-        // mDataByteSize is 0 for a 0-channel buffer, so there is nothing to
-        // read back — the absence of a crash here (and of the whole suite)
-        // is the assertion. State must still be untouched.
+        XCTAssertEqual(interleaved(output), [Float](repeating: 0, count: 4),
+                       "mDataByteSize must be silenced even though mNumberChannels == 0")
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.emitHostTime), 0)
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.firedCount), 0)
         XCTAssertEqual(rt_atomic_load_acquire(state.pointee.armed), 1)

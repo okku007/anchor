@@ -94,9 +94,21 @@ public final class MicCapture {
         // 48 kHz, larger than several of the effects this project exists to
         // distinguish, with no visible symptom. Mirrors PassthroughEngine
         // .init's identical pattern for its own two devices (Task 7 review
-        // fix, I3). Setting a rate the device already reports returns on the
-        // first poll, at negligible cost.
-        DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+        // fix, I3).
+        //
+        // Read before writing (Task 7 review round 2, NEW-1, same rationale
+        // as ClickSource.init): an unconditional write here would touch a
+        // device-global property even when nothing needs to change, and if
+        // this device is ever shared with another live IOProc, an
+        // unconditional write risks forcing a HAL format change underneath
+        // it. Skip the write when the device already reports the requested
+        // rate; `waitForSampleRateConvergence` then confirms-and-returns on
+        // its very first poll, at negligible cost.
+        let currentRate = DeviceDiscovery.describe(
+            id: device.id, scope: kAudioObjectPropertyScopeInput)?.nominalSampleRate ?? 0
+        if currentRate != sampleRate {
+            DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+        }
         let observedRate = waitForSampleRateConvergence(
             device.id, scope: kAudioObjectPropertyScopeInput, expected: sampleRate)
         guard observedRate == sampleRate else {

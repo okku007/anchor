@@ -119,9 +119,24 @@ public final class ClickSource {
         // whatever rate BlackHole already happened to be at would silently
         // corrupt every downstream sample-offset-to-seconds conversion.
         // Mirrors PassthroughEngine.init's identical pattern for its own two
-        // devices (Task 7 review fix, I3). Setting a rate the device already
-        // reports returns on the first poll, at negligible cost.
-        DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+        // devices (Task 7 review fix, I3).
+        //
+        // Read before writing (Task 7 review round 2, NEW-1): task-8-brief.md
+        // constructs `ClickSource` against BlackHole AFTER `engine.start()`
+        // has already made `PassthroughEngine`'s IOProc live on that same
+        // device. Nominal sample rate is a device-global property, so an
+        // unconditional write here would force the HAL to push a format
+        // change through a running IOProc if the rate ever needed to move —
+        // a glitch or an IO restart in the middle of a measurement. Skipping
+        // the write when the device already reports the requested rate turns
+        // this into a verifier that writes only when needed, which is what
+        // "verify the rate" should have meant; `waitForSampleRateConvergence`
+        // then confirms-and-returns on its very first poll, at negligible cost.
+        let currentRate = DeviceDiscovery.describe(
+            id: device.id, scope: kAudioObjectPropertyScopeOutput)?.nominalSampleRate ?? 0
+        if currentRate != sampleRate {
+            DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+        }
         let observedRate = waitForSampleRateConvergence(
             device.id, scope: kAudioObjectPropertyScopeOutput, expected: sampleRate)
         guard observedRate == sampleRate else {
