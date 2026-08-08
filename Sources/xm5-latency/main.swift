@@ -333,7 +333,7 @@ func runSoakCommand(_ arguments: [String]) {
 /// at the built-in speakers, a path whose delay is known to be small, and
 /// checks it recovers a plausible number. If it cannot, `runMeasure`'s
 /// Bluetooth figure means nothing.
-func runSelfTest(_ arguments: [String]) -> SelfTestResult {
+func runSelfTest(_ arguments: [String], sampleRate: Double = 44100) -> SelfTestResult {
     let trials = intOption(arguments, "--trials", default: 10)
     guard trials > 0 else {
         print("invalid --trials value: \(trials) (must be a positive integer)")
@@ -385,8 +385,12 @@ func runSelfTest(_ arguments: [String]) -> SelfTestResult {
     }
 
     do {
+        // Threaded, not defaulted, when `runReport` calls this (Directive B;
+        // Task 11 review, M8) — the standalone `selftest` command keeps the
+        // parameter's own default since it has no sibling sweep or soak to
+        // agree with.
         let sweep = try LatencySweep(blackHole: blackHole, output: speakers,
-                                     microphone: microphone)
+                                     microphone: microphone, sampleRate: sampleRate)
         let results = sweep.run(bufferSizes: [256], trialsPerSize: trials)
         guard let row = results.first else {
             print("selftest: no result produced.")
@@ -496,9 +500,26 @@ func runReport(_ arguments: [String]) {
     let allowUnreadableInputPath = arguments.contains("--allow-unreadable-input-path")
     let bufferSizes: [UInt32] = [64, 128, 256, 512]
 
+    // Fail fast on the two devices `runSelfTest` never itself looks for —
+    // it validates against BlackHole's OUTPUT scope and the built-in
+    // speakers, not BlackHole's INPUT scope or the XM5. Before this check,
+    // an operator missing either of those sat through the whole multi-minute
+    // self-test only to be told afterwards that a required device was
+    // missing (Task 11 review, M9). The devices `runSelfTest` DOES check
+    // (BlackHole output, the built-in microphone) are deliberately left to
+    // its own guards below: those already fail immediately, with their own
+    // specific message and exit code, so this check must not shadow them.
+    guard DeviceDiscovery.find(nameContains: "BlackHole",
+                               scope: kAudioObjectPropertyScopeInput) != nil,
+          DeviceDiscovery.find(nameContains: "WF-1000XM5",
+                               scope: kAudioObjectPropertyScopeOutput) != nil else {
+        print("Required devices missing. Run `xm5-latency devices` to check.")
+        exit(3)
+    }
+
     // The gate before the gate. It exits the process itself on a missing
     // device, so nothing below runs against a rig that never validated.
-    let selfTest = runSelfTest(arguments)
+    let selfTest = runSelfTest(arguments, sampleRate: sampleRate)
 
     guard let blackHoleOut = DeviceDiscovery.find(nameContains: "BlackHole",
                                                   scope: kAudioObjectPropertyScopeOutput),

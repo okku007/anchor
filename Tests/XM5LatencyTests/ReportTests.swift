@@ -93,6 +93,20 @@ final class ReportTests: XCTestCase {
                            sampleRate: sampleRate)
     }
 
+    /// Isolates the text between `## <header>` and the next `## ` heading (or
+    /// the end of the document), so an assertion can pin a specific table's
+    /// cell rather than being satisfied by unrelated prose elsewhere in the
+    /// document that happens to contain the same substring (Task 11 review,
+    /// M4).
+    private func section(_ markdown: String, _ header: String) -> String {
+        guard let range = markdown.range(of: "## \(header)") else { return "" }
+        let after = markdown[range.upperBound...]
+        if let nextHeaderRange = after.range(of: "\n## ") {
+            return String(after[..<nextHeaderRange.lowerBound])
+        }
+        return String(after)
+    }
+
     // MARK: - Verdict bands
 
     func testVerdictBands() {
@@ -182,6 +196,34 @@ final class ReportTests: XCTestCase {
         }
     }
 
+    func testSelfTestPassDoesNotClaimTrustworthinessWhileABlockerWithholdsTheVerdict() {
+        // I2: a passing self-test only proves the rig can recover a KNOWN
+        // path within its ceiling. It must not assert "figures below are
+        // trustworthy" in the very report that, further down, withholds the
+        // verdict because a published row's input path was untrusted — the
+        // precise failure the human-partner ruling on the Verdict gate was
+        // written against.
+        let markdown = renderReport(input(sweep: [row(trusted: false)], soaks: [soak()]))
+        XCTAssertTrue(markdown.contains("PASS"))
+        XCTAssertFalse(markdown.contains("Figures below are trustworthy"),
+                       "an unconditional trust claim must not appear while a blocker is active")
+        XCTAssertTrue(markdown.contains("No verdict can be issued"))
+    }
+
+    func testCleanRunIssuesAVerdictWithItsBandAndSummary() {
+        // I3: every previous verdict-rendering assertion was either a
+        // suppression check or a blocker-naming check — nothing pinned that
+        // a verdict is actually ISSUED when there are no blockers. Deleting
+        // the whole branch that prints the band would have passed all 21
+        // original tests; this fails if that happens.
+        let markdown = renderReport(input(sweep: [row()], soaks: [soak()]))
+        XCTAssertTrue(markdown.contains(Verdict.workable.displayName),
+                      "the band actually reached (workable, for a 180 ms median) must be named")
+        XCTAssertTrue(markdown.contains(Verdict.workable.summary),
+                      "the band's summary text must be printed")
+        XCTAssertFalse(markdown.contains("No verdict can be issued"))
+    }
+
     // MARK: - Rendering
 
     func testRenderedReportContainsEverySpecRequiredSection() {
@@ -246,9 +288,24 @@ final class ReportTests: XCTestCase {
     func testNilDriftAndLoadAreNotPrintedAsZero() {
         let markdown = renderReport(input(sweep: [row()],
                                           soaks: [soak(drift: nil, load: nil)]))
-        XCTAssertTrue(markdown.contains("not measured"))
-        XCTAssertFalse(markdown.contains("+0.0 ppm"),
-                       "a missing fit must never render as a measured zero")
+
+        // M4: the original assertion here was satisfied by the always-emitted
+        // "not measured" sentence in the Clock drift narrative below the
+        // table, not by either nil field's own cell — a `?? 0` bug in
+        // procLoadPercent's rendering would have stayed green because
+        // nothing here checked it. Pin both cells directly instead.
+        let driftSection = section(markdown, "Clock drift")
+        XCTAssertTrue(driftSection.contains("| 256 | not measured |"),
+                      "the drift cell itself, not just the narrative beneath it, must read " +
+                      "'not measured'")
+        XCTAssertFalse(driftSection.contains("+0.0 ppm"),
+                       "a missing drift fit must never render as a measured zero")
+
+        let headlineSection = section(markdown, "Round-trip latency by buffer size")
+        XCTAssertTrue(headlineSection.contains("not measured"),
+                      "the IOProc load cell must read 'not measured' when procLoadPercent is nil")
+        XCTAssertFalse(headlineSection.contains("0.0%"),
+                       "a missing load fit must never render as a measured zero percent")
     }
 
     func testOverflowedTrapIsNotReportedAsACleanRealTimeResult() {
@@ -262,6 +319,68 @@ final class ReportTests: XCTestCase {
         let markdown = renderReport(input(sweep: [row()], soaks: [soak(violations: 7)]))
         XCTAssertTrue(markdown.contains("§2.3"))
         XCTAssertFalse(markdown.contains("Zero allocations detected"))
+    }
+
+    func testUndercountMarkerSurvivesWhenTheSweepOverflowedButTheSoakDidNot() {
+        // I1: `runReport` soaks every buffer size, so the soak's count wins
+        // the cell on every real run — but the trap can trip during the
+        // *sweep* while the soak at the same buffer size stayed clean.
+        // Before the fix, reading only the soak's own overflow flag let the
+        // marker vanish from exactly the row that gets copy-pasted alone.
+        //
+        // The assertion is scoped to the headline table section, not the
+        // whole document: the Verdict section's blocker description ALSO
+        // contains the word "UNDERCOUNT" whenever the sweep row's own
+        // overflow flag trips a `.safetyTrapOverflowed` blocker, which it
+        // does here regardless of this fix — a whole-document substring
+        // check would pass even with the pre-fix table-cell logic restored.
+        let tripped = row(engine: engine(overflowed: true))
+        let markdown = renderReport(input(sweep: [tripped], soaks: [soak(overflowed: false)]))
+        let table = section(markdown, "Round-trip latency by buffer size")
+        XCTAssertTrue(table.contains("UNDERCOUNT"),
+                      "a sweep-time overflow must not vanish from the table cell because the " +
+                      "soak at the same buffer size was clean")
+        XCTAssertTrue(table.contains("[soak]"),
+                      "the cell must say which measurement window the printed count came from")
+    }
+
+    func testNoRealTimeDataIsNotReportedAsAMeasuredZero() {
+        // M5: "0 violations measured" and "nothing was ever measured" are
+        // different claims. A row whose engine never started, with no soak
+        // anywhere in the run, must not read as "Zero allocations detected"
+        // — there is no evidence behind that sentence here.
+        let noEngineRow = BufferSizeResult(
+            bufferFrames: 256, actualOutputBufferFrames: nil, actualInputBufferFrames: nil,
+            outputDeviceName: "Test Buds", inputDeviceName: "BlackHole 2ch",
+            statistics: nil, validTrials: 0, attemptedTrials: 3,
+            verdict: .tooFewTrialsAttempted(valid: 0, attempted: 3, required: 7),
+            engine: nil, inputPathTrusted: true, inputPathMicrophone: nil)
+        let markdown = renderReport(input(sweep: [noEngineRow], soaks: []))
+        XCTAssertTrue(markdown.contains("No real-time safety data was measured"))
+        XCTAssertFalse(markdown.contains("Zero allocations detected"))
+    }
+
+    func testNegativeGapIsNotAttributedToAACOrJitter() {
+        // M6: if the CoreAudio self-reported total exceeds the measured
+        // best-case, `best - reported` is negative. Attributing that to AAC
+        // encoding and jitter buffering would claim negative delay; it must
+        // instead read as a caveat about the self-reported figure.
+        let suspect = device(latency: 20000)
+        let markdown = renderReport(input(sweep: [row()], soaks: [], output: suspect))
+        XCTAssertTrue(markdown.contains("below"))
+        XCTAssertFalse(markdown.contains("The gap of"),
+                       "a negative gap must not be phrased as a positive one attributed to " +
+                       "AAC encoding or jitter buffering")
+    }
+
+    func testVerdictSectionUsesADisplayStringNotTheRawIdentifier() {
+        // M10: `Verdict.notViable.rawValue` ("notViable") is an internal
+        // identifier other code and tests rely on; the rendered document
+        // must show operator-facing text instead.
+        let tooSlow = row(median: 0.400)
+        let markdown = renderReport(input(sweep: [tooSlow], soaks: [soak()]))
+        XCTAssertTrue(markdown.contains(Verdict.notViable.displayName))
+        XCTAssertFalse(markdown.contains("notViable"))
     }
 
     // MARK: - Sample-rate reporting (Directive A)

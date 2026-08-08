@@ -6,6 +6,19 @@ public enum Verdict: String {
     case marginal
     case notViable
 
+    /// Operator-facing text for the rendered report. `rawValue` stays the
+    /// bare identifier (`"notViable"`) other code and tests rely on; this is
+    /// the only string that belongs in a document a human reads (Task 11
+    /// review, M10).
+    public var displayName: String {
+        switch self {
+        case .good: return "Good"
+        case .workable: return "Workable"
+        case .marginal: return "Marginal"
+        case .notViable: return "Not viable"
+        }
+    }
+
     public var summary: String {
         switch self {
         case .good:
@@ -152,6 +165,14 @@ func ms(_ seconds: Double) -> String {
 public func renderReport(_ input: ReportInput) -> String {
     var out = ""
 
+    // Computed once, up front, from `input` alone — recomputed here rather
+    // than threaded in as a parameter, so nothing downstream can bypass the
+    // gate (see the Verdict section). Needed early too: the self-test PASS
+    // sentence must not assert a trustworthiness claim that a blocker
+    // elsewhere in this same run contradicts (Task 11 review, I2).
+    let blockers = verdictBlockers(sweep: input.sweep, soaks: input.soaks,
+                                   selfTest: input.selfTest)
+
     out += "# Stage 0 — measured latency\n\n"
     out += "Generated \(input.generatedAt) by `xm5-latency report`.\n\n"
     out += "Output device: **\(input.outputDevice.name)**  \n"
@@ -172,7 +193,20 @@ public func renderReport(_ input: ReportInput) -> String {
         out += "No valid trials.\n\n"
     }
     if input.selfTest.passed {
-        out += "**PASS** — figures below are trustworthy.\n\n"
+        // The self-test only proves the rig can recover a KNOWN path within
+        // its ceiling — it says nothing about an untrusted input path or an
+        // overflowed RT trap elsewhere in this same run. Asserting
+        // unconditional trustworthiness here, in a quotable sentence, is
+        // exactly what the human-partner ruling on the Verdict gate exists
+        // to prevent (Task 11 review, I2): defer the trustworthiness call to
+        // the Verdict section, which is where every blocker is actually
+        // checked.
+        out += "**PASS** — the rig recovered a known-small latency within its ceiling."
+        if blockers.isEmpty {
+            out += " Figures below are trustworthy.\n\n"
+        } else {
+            out += " See **Verdict** below: other conditions still withhold the headline call.\n\n"
+        }
     } else {
         // Two conditions, reported separately: a ceiling miss and disagreeing
         // trials are different problems with different remedies.
@@ -199,18 +233,27 @@ public func renderReport(_ input: ReportInput) -> String {
             s.procLoadPercent.map { String(format: "%.1f%%", $0) } ?? "not measured"
         } ?? "—"
 
+        // `runReport` soaks every buffer size, so `soak` exists on every real
+        // run and the count below always comes from the soak's window, not
+        // the sweep's — but the trap can trip during either window
+        // independently, so BOTH flags must be checked. Reading only the
+        // window that supplied the count let a sweep-time overflow vanish
+        // from the one cell that gets copy-pasted alone (Task 11 review, I1).
         let count: UInt32?
-        let overflowed: Bool
+        let window: String
         if let soak {
             count = soak.safetyViolations
-            overflowed = soak.safetyTrapOverflowed
+            window = "soak"
         } else {
             count = row.safetyViolations
-            overflowed = row.safetyTrapOverflowed == true
+            window = "sweep"
         }
+        let overflowed = (soak?.safetyTrapOverflowed ?? false) || row.safetyTrapOverflowed == true
         // The marker rides on the number itself: a single table row gets
-        // copy-pasted without whatever line sits beneath it.
-        let violations = count.map { "\($0)\(overflowed ? " (possible UNDERCOUNT)" : "")" } ?? "—"
+        // copy-pasted without whatever line sits beneath it. The window tag
+        // says which measurement produced the count, since the two windows
+        // can now disagree about whether it overflowed.
+        let violations = count.map { "\($0) [\(window)]\(overflowed ? " (possible UNDERCOUNT)" : "")" } ?? "—"
 
         if let stats = row.statistics, row.reliable {
             out += "| \(row.bufferFrames) | \(ms(stats.median)) ms | \(ms(stats.minimum)) ms "
@@ -301,10 +344,23 @@ public func renderReport(_ input: ReportInput) -> String {
     }
     if let best = input.sweep.filter({ $0.reliable })
         .compactMap({ $0.statistics?.median }).min() {
-        out += "Measured best-case is \(ms(best)) ms. The gap of "
-        out += "**\(ms(best - reported)) ms** is delay invisible to software: AAC encoding "
-        out += "and the earbuds' jitter buffer. This is why the software-only estimate was "
-        out += "rejected as a measurement method.\n\n"
+        out += "Measured best-case is \(ms(best)) ms. "
+        let gap = best - reported
+        if gap >= 0 {
+            out += "The gap of **\(ms(gap)) ms** is delay invisible to software: AAC encoding "
+            out += "and the earbuds' jitter buffer. This is why the software-only estimate was "
+            out += "rejected as a measurement method.\n\n"
+        } else {
+            // A negative gap means the acoustic measurement came in BELOW
+            // what CoreAudio itself reports for the device — attributing
+            // that to AAC encoding or jitter buffering would claim negative
+            // delay. Flag the self-reported figure as suspect instead
+            // (Task 11 review, M6).
+            out += "This is **below** the device's own \(ms(reported)) ms self-report, which "
+            out += "should not happen if that figure were complete. Treat the CoreAudio "
+            out += "self-report above as unreliable for this device rather than attributing "
+            out += "the difference to AAC encoding or jitter buffering.\n\n"
+        }
     }
 
     out += "## Clock drift\n\n"
@@ -330,6 +386,12 @@ public func renderReport(_ input: ReportInput) -> String {
         || input.sweep.contains { $0.safetyTrapOverflowed == true }
     let totalViolations = input.soaks.reduce(UInt32(0)) { $0 + $1.safetyViolations }
         + input.sweep.compactMap(\.safetyViolations).reduce(UInt32(0), +)
+    // "0 violations" and "no engine ever ran to count them" are different
+    // claims — the former is evidence, the latter is a silent instrument.
+    // Collapsing them into the same "Zero allocations detected" sentence is
+    // the same defect this branch has now logged repeatedly for other nil
+    // fields (Task 11 review, M5).
+    let measured = !input.soaks.isEmpty || input.sweep.contains { $0.engine != nil }
 
     if overflowedAnywhere {
         out += "**The real-time thread table overflowed, so the reported count of "
@@ -337,6 +399,10 @@ public func renderReport(_ input: ReportInput) -> String {
         out += "fixed-size table of thread IDs; once it overflows, a low number means "
         out += "\"we stopped counting\", not \"we were clean\". BUILD_SPEC §2.3's decision "
         out += "to write the render path in Swift cannot be settled from this run.\n\n"
+    } else if !measured {
+        out += "**No real-time safety data was measured** — no soak ran and no sweep row "
+        out += "started an engine. This is not evidence of a clean pass; it is an empty "
+        out += "instrument, and BUILD_SPEC §2.3's decision cannot be settled from this run.\n\n"
     } else if totalViolations == 0 {
         out += "Zero allocations detected on any audio thread across every soak. This is the "
         out += "evidence the spec §2.3 decision to write the render path in Swift rests on; "
@@ -347,7 +413,13 @@ public func renderReport(_ input: ReportInput) -> String {
     }
 
     out += "## Assumptions\n\n"
-    out += "- Earbud-to-microphone spacing assumed 0.10 m (0.29 ms of flight time, subtracted).\n"
+    // Interpolated from the real constants rather than hardcoded, so this
+    // sentence cannot drift silently out of sync with what the measurement
+    // actually assumed (Task 11 review, M7).
+    let acousticSeconds = LatencySweep.acousticDistanceMetres / LatencySweep.speedOfSound
+    out += "- Earbud-to-microphone spacing assumed "
+    out += "\(String(format: "%.2f", LatencySweep.acousticDistanceMetres)) m "
+    out += "(\(String(format: "%.2f", acousticSeconds * 1000)) ms of flight time, subtracted).\n"
 
     // The correction the trials ACTUALLY subtracted is the live, post-start
     // snapshot each row carries, not the pre-run one in `input.microphone`.
@@ -382,8 +454,9 @@ public func renderReport(_ input: ReportInput) -> String {
     out += "far below the precision this measurement needs.\n\n"
 
     out += "## Verdict\n\n"
-    let blockers = verdictBlockers(sweep: input.sweep, soaks: input.soaks,
-                                   selfTest: input.selfTest)
+    // `blockers` was computed once, at the top of this function, from `input`
+    // alone — reused here rather than recomputed, but still not accepted as
+    // a parameter, so nothing outside `renderReport` can bypass the gate.
     if !blockers.isEmpty {
         out += "**No verdict can be issued from this run.**\n\n"
         for blocker in blockers {
@@ -395,7 +468,7 @@ public func renderReport(_ input: ReportInput) -> String {
     } else if let best = input.sweep.filter({ $0.reliable })
         .compactMap({ $0.statistics?.median }).min() {
         let call = verdict(medianSeconds: best)
-        out += "Best reliable median: **\(ms(best)) ms** → **\(call.rawValue)**\n\n"
+        out += "Best reliable median: **\(ms(best)) ms** → **\(call.displayName)**\n\n"
         out += "\(call.summary)\n"
     } else {
         out += "No reliable measurement was obtained. Re-run before drawing any conclusion.\n"
