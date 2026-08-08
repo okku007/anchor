@@ -258,6 +258,44 @@ func runMeasure(_ arguments: [String]) {
     }
 }
 
+func runSoakCommand(_ arguments: [String]) {
+    let seconds = Double(intOption(arguments, "--seconds", default: 60))
+    let bufferSizes: [UInt32] = [64, 128, 256, 512]
+
+    guard let input = DeviceDiscovery.find(nameContains: "BlackHole",
+                                           scope: kAudioObjectPropertyScopeInput) else {
+        print("BlackHole 2ch not found.")
+        exit(3)
+    }
+    guard let output = DeviceDiscovery.find(nameContains: "WF-1000XM5",
+                                            scope: kAudioObjectPropertyScopeOutput) else {
+        print("WF-1000XM5 not found.")
+        exit(4)
+    }
+
+    print("Soaking each buffer size for \(Int(seconds))s. Play continuous audio into BlackHole.\n")
+    for bufferFrames in bufferSizes {
+        do {
+            let result = try runSoak(input: input, output: output,
+                                     bufferFrames: bufferFrames, seconds: seconds)
+            print(String(format: "buffer %4d: over %d  under %d  drift %+.1f ppm  load %.1f%%  max %.1f µs  RT violations %d",
+                         result.bufferFrames, result.overruns, result.underruns,
+                         result.driftPPM, result.procLoadPercent,
+                         result.maxProcSeconds * 1e6, result.safetyViolations))
+            // The trap tracks a fixed-size table of thread IDs; a reported 0
+            // after an overflow means "we stopped counting", not "clean" —
+            // never let the row above read as a pass on its own (Task 8
+            // review, I2 and M2).
+            if result.safetyTrapOverflowed {
+                print("  WARNING: RT thread table overflowed — the RT violations count above " +
+                      "may be an undercount and must not be read as a clean pass")
+            }
+        } catch {
+            print("buffer \(bufferFrames): \(error)")
+        }
+    }
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 switch arguments.first {
@@ -267,6 +305,8 @@ case "passthrough":
     runPassthrough(arguments)
 case "measure":
     runMeasure(arguments)
+case "soak":
+    runSoakCommand(arguments)
 case let other:
     if let other { print("unknown command: \(other)") }
     print("""
@@ -276,6 +316,7 @@ case let other:
       passthrough [--buffer N] [--seconds N] [--trap]   pass BlackHole -> XM5
       measure [--trials N] [--allow-unreadable-input-path]
                   sweep buffer sizes and measure latency
+      soak [--seconds N]                       dropouts, clock drift, IOProc load
     """)
     exit(other == nil ? 1 : 2)
 }

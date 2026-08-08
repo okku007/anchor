@@ -85,4 +85,32 @@ final class StatisticsTests: XCTestCase {
         // function must still be total.
         XCTAssertEqual(consensusCount([0, 0, 5], relativeTolerance: 0.5), 2)
     }
+
+    // MARK: - linearSlope (the drift primitive behind the soak's ring-fill trend)
+
+    func testLinearSlopeOfFlatSeriesIsZero() {
+        let xs = [0.0, 1.0, 2.0, 3.0]
+        let ys = [500.0, 500.0, 500.0, 500.0]
+        XCTAssertEqual(linearSlope(xs: xs, ys: ys)!, 0, accuracy: 1e-12)
+    }
+
+    func testLinearSlopeRecoversKnownGradient() {
+        // Ring fill climbing by 12 frames per second.
+        let xs = [0.0, 1.0, 2.0, 3.0, 4.0]
+        let ys = [100.0, 112.0, 124.0, 136.0, 148.0]
+        XCTAssertEqual(linearSlope(xs: xs, ys: ys)!, 12, accuracy: 1e-9)
+    }
+
+    func testLinearSlopeHandlesNegativeGradient() {
+        let xs = [0.0, 2.0, 4.0]
+        let ys = [200.0, 180.0, 160.0]
+        XCTAssertEqual(linearSlope(xs: xs, ys: ys)!, -10, accuracy: 1e-9)
+    }
+
+    func testLinearSlopeReturnsNilForDegenerateInput() {
+        XCTAssertNil(linearSlope(xs: [1.0], ys: [1.0]))
+        XCTAssertNil(linearSlope(xs: [1.0, 2.0], ys: [1.0]))
+        // All x identical: the slope is undefined, not infinite.
+        XCTAssertNil(linearSlope(xs: [3.0, 3.0, 3.0], ys: [1.0, 2.0, 3.0]))
+    }
 }

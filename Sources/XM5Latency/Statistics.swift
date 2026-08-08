@@ -93,3 +93,23 @@ public func consensusCount(_ values: [Double], relativeTolerance: Double) -> Int
     }
     return best
 }
+
+/// Least-squares gradient of ys against xs. Returns nil when the input is too
+/// short or every x is identical, in which case no line is defined.
+public func linearSlope(xs: [Double], ys: [Double]) -> Double? {
+    guard xs.count == ys.count, xs.count >= 2 else { return nil }
+
+    let n = Double(xs.count)
+    let meanX = xs.reduce(0, +) / n
+    let meanY = ys.reduce(0, +) / n
+
+    var numerator = 0.0
+    var denominator = 0.0
+    for i in 0..<xs.count {
+        let dx = xs[i] - meanX
+        numerator += dx * (ys[i] - meanY)
+        denominator += dx * dx
+    }
+    guard denominator > 0 else { return nil }
+    return numerator / denominator
+}
