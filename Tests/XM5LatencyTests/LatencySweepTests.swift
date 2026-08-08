@@ -227,6 +227,80 @@ final class LatencySweepTests: XCTestCase {
         XCTAssertEqual(ids, [7])
     }
 
+    // MARK: - selectBuiltInSpeakerCandidateIndex (Task 10 review, I6)
+
+    func testPrefersBuiltInOverMacBookTierForSpeakers() {
+        // "Built-in" is tried before "MacBook", so a tier-1 match must win
+        // even when the tier-2 candidate appears earlier in the array.
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "MacBook Pro Speakers", outputChannels: 2),
+            (name: "Built-in Output", outputChannels: 2),
+        ]
+        let index = selectBuiltInSpeakerCandidateIndex(from: devices)
+        XCTAssertEqual(index, 1)
+    }
+
+    func testAcceptsOutputSubstringAsWellAsSpeakerInTheName() {
+        // The requirement is "speaker" OR "output" — "output" alone must
+        // also satisfy it, not just "speaker".
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "MacBook Pro Output", outputChannels: 2),
+        ]
+        XCTAssertEqual(selectBuiltInSpeakerCandidateIndex(from: devices), 0)
+    }
+
+    func testRejectsBuiltInNameWithoutSpeakerOrOutputSubstring() {
+        // "Built-in" matches the tier-1 name substring, but nothing here
+        // says "speaker" or "output", and nothing says "macbook" either —
+        // this must fall through to nil rather than the fallback tier
+        // rescuing it (the fallback only checks for "macbook").
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "Built-in Whatever", outputChannels: 2),
+        ]
+        XCTAssertNil(selectBuiltInSpeakerCandidateIndex(from: devices))
+    }
+
+    func testSkipsZeroOutputChannelDevicesInTheNamedTiers() {
+        // A device that otherwise matches tier 1 by name but carries no
+        // actual output channel (e.g. a stale or disconnected entry) must
+        // not be selected.
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "MacBook Pro Speakers", outputChannels: 0),
+        ]
+        XCTAssertNil(selectBuiltInSpeakerCandidateIndex(from: devices))
+    }
+
+    func testFallsBackToMacbookOnlyTierWhenNoSpeakerOrOutputNameMatches() {
+        // No device satisfies the "speaker"/"output" requirement of the
+        // first two tiers, but one is still named for the machine and
+        // carries output channels — the fallback tier must still find it.
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "BlackHole 2ch", outputChannels: 2),
+            (name: "MacBook Pro Microphone", outputChannels: 0),
+            (name: "MacBook Pro", outputChannels: 2),
+        ]
+        XCTAssertEqual(selectBuiltInSpeakerCandidateIndex(from: devices), 2)
+    }
+
+    func testReturnsNilWhenNoSpeakerCandidateMatchesAtAll() {
+        // Both devices carry output channels, but neither name says
+        // "built-in" or "macbook" — output channels alone must never be
+        // enough to select a device (this is the failure mode I6 exists to
+        // guard against: silently measuring the wrong device).
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "BlackHole 2ch", outputChannels: 2),
+            (name: "WF-1000XM5", outputChannels: 2),
+        ]
+        XCTAssertNil(selectBuiltInSpeakerCandidateIndex(from: devices))
+    }
+
+    func testSpeakerMatchingIsCaseInsensitive() {
+        let devices: [(name: String, outputChannels: Int)] = [
+            (name: "built-in SPEAKERS", outputChannels: 2),
+        ]
+        XCTAssertEqual(selectBuiltInSpeakerCandidateIndex(from: devices), 0)
+    }
+
     // MARK: - LatencySweep.init (deviation 3: reject an untrustworthy input path)
 
     func testInitThrowsWhenMicrophoneHasUnreadableProperties() {
@@ -502,10 +576,11 @@ final class LatencySweepTests: XCTestCase {
             outputDeviceName: "WF-1000XM5", inputDeviceName: "BlackHole 2ch",
             statistics: nil, validTrials: 0, attemptedTrials: 10,
             verdict: reliabilityVerdict(latencies: [], attemptedTrials: 10),
-            engine: nil, inputPathTrusted: true)
+            engine: nil, inputPathTrusted: true, inputPathMicrophone: nil)
         XCTAssertNil(result.safetyViolations)
         XCTAssertNil(result.safetyTrapOverflowed)
         XCTAssertFalse(result.reliable)
+        XCTAssertNil(result.inputPathMicrophone)
     }
 
     func testResultCarriesTheEngineCountersThatDiagnoseAScatteredRun() {
@@ -521,7 +596,7 @@ final class LatencySweepTests: XCTestCase {
             statistics: statistics([0.29, 0.29]), validTrials: 2, attemptedTrials: 10,
             verdict: reliabilityVerdict(latencies: [0.29, 0.29], attemptedTrials: 10),
             engine: EngineReading(safetyViolations: 2, safetyTrapOverflowed: true, stats: stats),
-            inputPathTrusted: true)
+            inputPathTrusted: true, inputPathMicrophone: nil)
         XCTAssertEqual(result.engine?.stats.overruns, 3)
         XCTAssertEqual(result.engine?.stats.underruns, 5)
         XCTAssertEqual(result.engine?.stats.ringFillFrames, 512)
@@ -535,8 +610,23 @@ final class LatencySweepTests: XCTestCase {
             outputDeviceName: "WF-1000XM5", inputDeviceName: "BlackHole 2ch",
             statistics: statistics([0.29]), validTrials: 1, attemptedTrials: 1,
             verdict: .reliable(consensusTrials: 1, validTrials: 1),
-            engine: nil, inputPathTrusted: true)
+            engine: nil, inputPathTrusted: true, inputPathMicrophone: nil)
         XCTAssertTrue(result.reliable)
+    }
+
+    func testResultCarriesTheLiveMicrophoneUsedForItsInputPathCorrection() {
+        // A caller (runSelfTest, Task 10 review I1) needs this to print what
+        // was actually subtracted from every trial in the row — the median
+        // alone gives no way to check the correction's sign or magnitude.
+        let mic = device(id: 9, name: "MacBook Pro Microphone", inputChannels: 1)
+        let result = BufferSizeResult(
+            bufferFrames: 256, actualOutputBufferFrames: 256, actualInputBufferFrames: 256,
+            outputDeviceName: "MacBook Pro Speakers", inputDeviceName: "BlackHole 2ch",
+            statistics: statistics([0.02]), validTrials: 1, attemptedTrials: 1,
+            verdict: .reliable(consensusTrials: 1, validTrials: 1),
+            engine: nil, inputPathTrusted: true, inputPathMicrophone: mic)
+        XCTAssertEqual(result.inputPathMicrophone?.id, 9)
+        XCTAssertEqual(result.inputPathMicrophone?.name, "MacBook Pro Microphone")
     }
 
     // MARK: - evaluateSelfTest (Task 10; human-partner ruling: pass requires

@@ -87,6 +87,16 @@ public enum ReliabilityVerdict: Equatable, CustomStringConvertible {
                 valid, consensus, tolerance * 100, required)
         }
     }
+
+    /// True iff this verdict is `.reliable` — the one case where a figure may
+    /// be published. `BufferSizeResult.reliable` and `evaluateSelfTest`'s
+    /// `trialsAgree` both read this instead of each re-implementing `if case
+    /// .reliable = verdict`, which had drifted into two independent copies of
+    /// the same one-line test (Task 10 review, Minor).
+    public var isReliable: Bool {
+        if case .reliable = self { return true }
+        return false
+    }
 }
 
 /// Number of agreeing trials required out of `validTrials`, rounded up.
@@ -178,13 +188,19 @@ public struct BufferSizeResult {
     /// Every latency in this row is then inflated by an unknown amount.
     public let inputPathTrusted: Bool
 
+    /// The microphone snapshot actually used to compute `inputPathSeconds`
+    /// for every trial in this row — the live, re-described snapshot from
+    /// `verifiedMicrophoneSnapshot`, not the stale pre-start one. Carried
+    /// through so a caller can print the correction it subtracted (the input
+    /// path in ms, the four frame counts behind it) instead of asserting a
+    /// figure with no way to check what produced it (Task 10 review, I1).
+    /// `nil` when no engine ran for this row.
+    public let inputPathMicrophone: AudioDeviceInfo?
+
     /// False when too few trials survived — or too few of the survivors
     /// agreed — to publish a figure. Derived from `verdict` so the two can
     /// never disagree.
-    public var reliable: Bool {
-        if case .reliable = verdict { return true }
-        return false
-    }
+    public var reliable: Bool { verdict.isReliable }
 
     /// `nil` when no engine ran for this row — see `EngineReading`.
     public var safetyViolations: UInt32? { engine?.safetyViolations }
@@ -302,27 +318,63 @@ public func findBuiltInMicrophone(excludingNameContaining excluded: String = "WF
     return nil
 }
 
+/// Candidate substrings tried in priority order by
+/// `selectBuiltInSpeakerCandidateIndex`, before its "macbook"-only fallback
+/// tier.
+private let builtInSpeakerCandidates = ["Built-in", "MacBook"]
+
+/// Pure selection logic behind `findBuiltInSpeakers`: walks `devices` in
+/// priority-tier order — first every device whose name contains "Built-in"
+/// AND either "speaker" or "output", then every device matching "MacBook"
+/// under the same requirement — and returns the index of the first one that
+/// also reports at least one output channel. Falls back to the index of the
+/// first device whose name merely contains "macbook" with output channels
+/// once both tiers are exhausted.
+///
+/// Mirrors `selectBuiltInMicrophoneCandidateIDs`'s shape and its
+/// `internal`-for-`@testable` rationale — this is the one piece of
+/// `findBuiltInSpeakers` that does not require a live device, so it is
+/// factored out to be testable (Task 10 review, I6; the doc comment this
+/// replaces incorrectly claimed this selection logic was untestable "for the
+/// same reason `findBuiltInMicrophone` is not" — that microphone lookup's own
+/// selection logic has been extracted and tested since Task 8). Takes
+/// indices rather than `AudioObjectID`s, unlike its microphone counterpart:
+/// nothing here needs to fall through to a second candidate at a
+/// `DeviceDiscovery.describe` step the way the microphone lookup does, so the
+/// index of the single winning device is all `findBuiltInSpeakers` needs
+/// back.
+func selectBuiltInSpeakerCandidateIndex(
+    from devices: [(name: String, outputChannels: Int)]
+) -> Int? {
+    for candidate in builtInSpeakerCandidates {
+        for (index, device) in devices.enumerated() {
+            let lowered = device.name.lowercased()
+            guard lowered.contains(candidate.lowercased()) else { continue }
+            guard lowered.contains("speaker") || lowered.contains("output") else { continue }
+            guard device.outputChannels > 0 else { continue }
+            return index
+        }
+    }
+    return devices.firstIndex {
+        $0.name.lowercased().contains("macbook") && $0.outputChannels > 0
+    }
+}
+
 /// Locates the MacBook's built-in speakers: the reference output path for
 /// `evaluateSelfTest`, chosen because its acoustic delay is known to be
 /// small, unlike the Bluetooth path this whole harness exists to measure.
 ///
-/// Not unit-testable without hardware, for the same reason
-/// `findBuiltInMicrophone` is not (it depends on live device enumeration via
-/// `DeviceDiscovery.all()`) — an accepted, disclosed gap rather than
-/// something to mock around.
+/// The selection logic itself lives in `selectBuiltInSpeakerCandidateIndex`
+/// and is tested directly; only this function's single `DeviceDiscovery.all()`
+/// enumeration is untestable without hardware (Task 10 review, I6).
+/// Enumerates once — the code this replaced walked `DeviceDiscovery.all()` up
+/// to three times per call, each a full HAL enumeration with multiple
+/// property reads per device, where `findBuiltInMicrophone` needs only one.
 public func findBuiltInSpeakers() -> AudioDeviceInfo? {
-    for candidate in ["Built-in", "MacBook"] {
-        for device in DeviceDiscovery.all() {
-            guard device.name.lowercased().contains(candidate.lowercased()) else { continue }
-            guard device.name.lowercased().contains("speaker")
-                    || device.name.lowercased().contains("output") else { continue }
-            if device.outputChannels > 0 { return device }
-        }
-    }
-    // Fall back to any built-in device carrying output channels.
-    return DeviceDiscovery.all().first {
-        $0.name.lowercased().contains("macbook") && $0.outputChannels > 0
-    }
+    let devices = DeviceDiscovery.all()
+    let candidates = devices.map { (name: $0.name, outputChannels: $0.outputChannels) }
+    guard let index = selectBuiltInSpeakerCandidateIndex(from: candidates) else { return nil }
+    return devices[index]
 }
 
 /// Validates the microphone snapshot re-taken once its capture IOProc is live,
@@ -595,7 +647,8 @@ public final class LatencySweep {
                 attemptedTrials: trials,
                 verdict: reliabilityVerdict(latencies: latencies, attemptedTrials: trials),
                 engine: reading,
-                inputPathTrusted: liveMicrophone.unreadableProperties.isEmpty
+                inputPathTrusted: liveMicrophone.unreadableProperties.isEmpty,
+                inputPathMicrophone: liveMicrophone
             )
         } catch {
             print("  buffer \(bufferFrames): \(error)")
@@ -616,7 +669,10 @@ public final class LatencySweep {
                 // Nothing was measured, so there is no input path to vouch
                 // for. Report untrusted whenever the escape hatch was in
                 // force rather than claiming a trust this row never earned.
-                inputPathTrusted: !allowUnreadableInputPath
+                inputPathTrusted: !allowUnreadableInputPath,
+                // No engine ran, so there is no live microphone snapshot to
+                // show the correction from.
+                inputPathMicrophone: nil
             )
         }
     }
@@ -684,12 +740,6 @@ public struct SelfTestResult {
     /// through so a caller can explain *why* the trials did or did not
     /// agree — `verdict.description` is already written for operators.
     public let verdict: ReliabilityVerdict
-    /// True only when BOTH `ceilingCleared` and `trialsAgree` hold
-    /// (human-partner ruling). The brief's original condition checked only
-    /// the median against the ceiling, which would print PASS on trials that
-    /// do not agree with each other — precisely the data Task 8's
-    /// reliability gate exists to reject.
-    public let passed: Bool
     public let ceilingSeconds: Double
     /// True iff `statistics.median` is positive and under `ceilingSeconds`.
     /// Split out from `passed` so a failure can be attributed to this
@@ -701,6 +751,19 @@ public struct SelfTestResult {
     /// True iff `verdict` is `.reliable` — the surviving trials agree with
     /// each other, independent of where their centre landed.
     public let trialsAgree: Bool
+
+    /// True only when BOTH `ceilingCleared` and `trialsAgree` hold
+    /// (human-partner ruling). The brief's original condition checked only
+    /// the median against the ceiling, which would print PASS on trials that
+    /// do not agree with each other — precisely the data Task 8's
+    /// reliability gate exists to reject.
+    ///
+    /// Computed, not stored (Task 10 review, Minor) — mirrors
+    /// `BufferSizeResult.reliable`, which is a computed property specifically
+    /// so its verdict and its bool "can never disagree" (LatencySweep.swift,
+    /// see that doc comment). A stored `passed` relied on `evaluateSelfTest`
+    /// being the only constructor to keep all three fields consistent.
+    public var passed: Bool { ceilingCleared && trialsAgree }
 }
 
 /// The built-in speaker path traverses BlackHole and two device buffers but no
@@ -714,16 +777,9 @@ public func evaluateSelfTest(_ statistics: Statistics?,
                              verdict: ReliabilityVerdict,
                              ceilingSeconds: Double = 0.060) -> SelfTestResult {
     let ceilingCleared = (statistics?.median).map { $0 > 0 && $0 < ceilingSeconds } ?? false
-    let trialsAgree: Bool
-    if case .reliable = verdict {
-        trialsAgree = true
-    } else {
-        trialsAgree = false
-    }
     return SelfTestResult(statistics: statistics,
                           verdict: verdict,
-                          passed: ceilingCleared && trialsAgree,
                           ceilingSeconds: ceilingSeconds,
                           ceilingCleared: ceilingCleared,
-                          trialsAgree: trialsAgree)
+                          trialsAgree: verdict.isReliable)
 }

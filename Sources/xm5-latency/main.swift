@@ -354,11 +354,35 @@ func runSelfTest(_ arguments: [String]) -> SelfTestResult {
         exit(6)
     }
 
+    // Both ClickSource and PassthroughEngine open their IOProcs directly on
+    // the device id they are given — neither goes anywhere near the system's
+    // default output device. "Set the system volume" therefore names the
+    // wrong control whenever \(speakers.name) is not itself the current
+    // default output: the media keys and the Sound pane's main slider would
+    // be adjusting whatever IS default (e.g. BlackHole), not the speakers
+    // this test actually measures (Task 10 review, I4).
     print("""
     Self-test: \(blackHole.name) -> \(speakers.name), captured on \(microphone.name).
-    Set the system volume to roughly half and keep the room quiet.
+    This drives \(speakers.name) directly, regardless of the system's default output — raise
+    ITS volume, not "the system volume": if it is not the current default, select it once in
+    System Settings -> Sound -> Output (or Audio MIDI Setup) to set its level to roughly
+    half, then switch the default back afterwards if you need it elsewhere. Keep the room
+    quiet.
 
     """)
+
+    // A run below the floor can never be marked PASS or FAIL on trial
+    // agreement, so say so up front rather than letting the run print a FAIL
+    // banner it cannot back up (Task 8 review, D1; Task 10 review, I5).
+    if trials < LatencySweep.minimumValidTrials {
+        print("""
+        NOTE: --trials \(trials) is below the \(LatencySweep.minimumValidTrials)-trial reliability floor.
+        This exercises the whole pipeline, but the self-test cannot be marked PASS or FAIL on
+        trial agreement however well it goes. Use --trials \(LatencySweep.minimumValidTrials) or
+        more for a run that counts.
+
+        """)
+    }
 
     do {
         let sweep = try LatencySweep(blackHole: blackHole, output: speakers,
@@ -375,14 +399,58 @@ func runSelfTest(_ arguments: [String]) -> SelfTestResult {
                          stats.median * 1000, stats.standardDeviation * 1000,
                          stats.sampleCount))
         }
+
+        // Show the correction this run subtracted from every trial, printed
+        // unconditionally rather than only when it happens to differ from a
+        // stale snapshot — the operator otherwise sees a corrected figure
+        // with no way to check what produced it. This is what makes the
+        // input-path sign and the possible bufferFrameSize double-count
+        // checkable by inspection against a chain model (Task 10 review, I1).
+        if let mic = row.inputPathMicrophone {
+            let acoustic = LatencySweep.acousticDistanceMetres / LatencySweep.speedOfSound
+            print(String(format: "input path subtracted: %.2f ms  (latency %d + safety %d + " +
+                         "stream %d + buffer %d frames @ %.0f Hz on %@)",
+                         inputPathSeconds(mic) * 1000, mic.latencyFrames, mic.safetyOffsetFrames,
+                         mic.streamLatencyFrames, mic.bufferFrameSize, mic.nominalSampleRate,
+                         mic.name))
+            print(String(format: "acoustic flight time subtracted: %.3f ms  (%.0f mm @ %.0f m/s)",
+                         acoustic * 1000, LatencySweep.acousticDistanceMetres * 1000,
+                         LatencySweep.speedOfSound))
+        } else {
+            print("input path: not measured — no engine ran for this buffer size")
+        }
+
+        // Printed regardless of PASS/FAIL: the one command whose entire
+        // output is "the measurement rig is trustworthy" must not decline to
+        // look at whether it logged RT violations or ring overruns while
+        // producing that verdict (Task 8 review, I2 and I5; Task 10 review,
+        // I3). Also carries the untrusted-input-path warning, since
+        // `bufferSizeWarnings` checks `inputPathTrusted` too.
+        if let engine = row.engine {
+            print("RT violations: \(engine.safetyViolations)" +
+                  (engine.safetyTrapOverflowed ? " (possible UNDERCOUNT, see WARNING)" : ""))
+            print("ring: \(engine.stats.overruns) overruns, " +
+                  "\(engine.stats.underruns) underruns, " +
+                  "\(engine.stats.ringFillFrames) frames standing fill")
+        } else {
+            print("RT violations: not measured — no engine ran for this buffer size")
+        }
+        for warning in bufferSizeWarnings(row) { print("WARNING: \(warning)") }
+
         if result.passed {
-            print("PASS — the measurement rig is trustworthy.")
+            print("\nPASS — the measurement rig is trustworthy.")
+        } else if case .tooFewTrialsAttempted = result.verdict {
+            // Not a FAIL: the run never attempted enough trials to clear the
+            // reliability floor, so it could not have earned a verdict
+            // either way (Task 8 review, D1; Task 10 review, I5) — the NOTE
+            // above already said this before the run started.
+            print("\nINCONCLUSIVE — \(result.verdict.description)")
         } else {
             // Two distinct conditions, reported separately: a ceiling miss
             // and disagreeing trials are different problems with different
             // remedies, and a bare FAIL that conflates them sends the
             // operator down the wrong path (human-partner ruling).
-            print("FAIL — the rig did not recover a trustworthy built-in-speaker latency:")
+            print("\nFAIL — the rig did not recover a trustworthy built-in-speaker latency:")
             if !result.ceilingCleared {
                 if let stats = result.statistics {
                     print(String(format: "  median %.1f ms does not clear the %d ms ceiling — " +
