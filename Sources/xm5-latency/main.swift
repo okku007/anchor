@@ -473,6 +473,83 @@ func runSelfTest(_ arguments: [String]) -> SelfTestResult {
     }
 }
 
+/// Full run: self-test, sweep, soak, and the `docs/latency.md` deliverable
+/// (Task 11). Reuses `runSelfTest`'s own exit behaviour — it exits the
+/// process itself on a missing device, but returns (rather than exiting) on
+/// FAIL, so a failed self-test still reaches `renderReport` and the report is
+/// still written; only the verdict is withheld (human-partner ruling).
+func runReport(_ arguments: [String]) {
+    // ONE binding, threaded into every consumer, so the sweep, the soak and
+    // the report can never disagree about what rate ran (Directive B).
+    let sampleRate = 44100.0
+
+    let trials = intOption(arguments, "--trials", default: 10)
+    guard trials > 0 else {
+        print("invalid --trials value: \(trials) (must be a positive integer)")
+        exit(6)
+    }
+    let soakSeconds = Double(intOption(arguments, "--soak-seconds", default: 60))
+    guard soakSeconds > 0 else {
+        print("invalid --soak-seconds value: \(Int(soakSeconds)) (must be a positive integer)")
+        exit(6)
+    }
+    let allowUnreadableInputPath = arguments.contains("--allow-unreadable-input-path")
+    let bufferSizes: [UInt32] = [64, 128, 256, 512]
+
+    // The gate before the gate. It exits the process itself on a missing
+    // device, so nothing below runs against a rig that never validated.
+    let selfTest = runSelfTest(arguments)
+
+    guard let blackHoleOut = DeviceDiscovery.find(nameContains: "BlackHole",
+                                                  scope: kAudioObjectPropertyScopeOutput),
+          let blackHoleIn = DeviceDiscovery.find(nameContains: "BlackHole",
+                                                 scope: kAudioObjectPropertyScopeInput),
+          let output = DeviceDiscovery.find(nameContains: "WF-1000XM5",
+                                            scope: kAudioObjectPropertyScopeOutput),
+          let microphone = findBuiltInMicrophone() else {
+        print("Required devices missing. Run `xm5-latency devices` to check.")
+        exit(3)
+    }
+
+    do {
+        print("\nSweeping buffer sizes...\n")
+        let sweep = try LatencySweep(blackHole: blackHoleOut, output: output,
+                                     microphone: microphone,
+                                     sampleRate: sampleRate,
+                                     allowUnreadableInputPath: allowUnreadableInputPath)
+            .run(bufferSizes: bufferSizes, trialsPerSize: trials)
+
+        print("\nSoaking...\n")
+        var soaks: [SoakResult] = []
+        for bufferFrames in bufferSizes {
+            soaks.append(try runSoak(input: blackHoleIn, output: output,
+                                     bufferFrames: bufferFrames, seconds: soakSeconds,
+                                     sampleRate: sampleRate))
+            print("  buffer \(bufferFrames) done")
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        let markdown = renderReport(ReportInput(
+            generatedAt: formatter.string(from: Date()),
+            outputDevice: output, inputDevice: blackHoleIn, microphone: microphone,
+            sweep: sweep, soaks: soaks, selfTest: selfTest, sampleRate: sampleRate))
+
+        try writeReport(markdown, to: "docs/latency.md")
+        print("\nWrote docs/latency.md")
+
+        // Say it on the terminal too — an operator who never opens the file
+        // must not be left thinking a verdict was issued.
+        let blockers = verdictBlockers(sweep: sweep, soaks: soaks, selfTest: selfTest)
+        if !blockers.isEmpty {
+            print("\nNO VERDICT ISSUED — \(blockers.count) blocking condition(s). See the report.")
+        }
+    } catch {
+        print(error)
+        exit(5)
+    }
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 switch arguments.first {
@@ -486,6 +563,8 @@ case "soak":
     runSoakCommand(arguments)
 case "selftest":
     _ = runSelfTest(arguments)
+case "report":
+    runReport(arguments)
 case let other:
     if let other { print("unknown command: \(other)") }
     print("""
@@ -497,6 +576,7 @@ case let other:
                   sweep buffer sizes and measure latency
       soak [--seconds N]                       dropouts, clock drift, IOProc load
       selftest [--trials N]                    validate the rig against built-in speakers
+      report [--trials N] [--soak-seconds N]   full run; writes docs/latency.md
     """)
     exit(other == nil ? 1 : 2)
 }
