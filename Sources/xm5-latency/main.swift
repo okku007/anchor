@@ -112,24 +112,56 @@ func runPassthrough(_ arguments: [String]) {
 /// be an undercount.
 func bufferSizeWarnings(_ result: BufferSizeResult) -> [String] {
     var warnings: [String] = []
-    if let actual = result.actualBufferFrames {
-        if actual != result.bufferFrames {
-            warnings.append("requested \(result.bufferFrames) frames but the HAL is actually " +
-                            "running \(actual) — this row does not measure what its label claims")
-        }
-    } else {
-        warnings.append("actual buffer size could not be read back — the \(result.bufferFrames) " +
-                        "above is only the request, not a confirmed measurement")
+
+    guard result.engine != nil else {
+        // No engine ever started for this row; `runOne` already printed the
+        // error inline. Read-back warnings here would only add noise about
+        // properties that were never going to be read.
+        warnings.append("no engine ran for this buffer size — see the error printed above " +
+                        "during the run; nothing in this row was measured")
+        return warnings
     }
-    if result.safetyTrapOverflowed {
-        warnings.append("RT thread table overflowed — the RT-violation count below may be an " +
+
+    // Both halves, not just one: `PassthroughEngine.init` sets the buffer size
+    // on the input device as well as the output, so checking one leaves the
+    // other free to clamp silently (Task 8 review, I1).
+    func checkReadBack(_ actual: UInt32?, _ deviceName: String) {
+        guard let actual else {
+            warnings.append("\(deviceName)'s actual buffer size could not be read back — the " +
+                            "\(result.bufferFrames) in this row's label is only the request, " +
+                            "not a confirmed measurement")
+            return
+        }
+        if actual != result.bufferFrames {
+            warnings.append("requested \(result.bufferFrames) frames but \(deviceName) is " +
+                            "actually running \(actual) — this row does not measure what its " +
+                            "label claims")
+        }
+    }
+    checkReadBack(result.actualOutputBufferFrames, result.outputDeviceName)
+    checkReadBack(result.actualInputBufferFrames, result.inputDeviceName)
+
+    if result.safetyTrapOverflowed == true {
+        warnings.append("RT thread table overflowed — this row's RT-violation count may be an " +
                         "undercount and must not be read as a clean pass")
+    }
+    if !result.inputPathTrusted {
+        warnings.append("--allow-unreadable-input-path was in force and this row's microphone " +
+                        "had unreadable input-path properties — every figure in this row is " +
+                        "inflated by an unknown amount and must not be published")
     }
     return warnings
 }
 
 func runMeasure(_ arguments: [String]) {
     let trials = intOption(arguments, "--trials", default: 10)
+    guard trials > 0 else {
+        print("invalid --trials value: \(trials) (must be a positive integer)")
+        exit(6)
+    }
+    // Escape hatch for LatencySweep's input-path guard. Opt-in only, and every
+    // row it lets through is marked untrusted in the summary.
+    let allowUnreadableInputPath = arguments.contains("--allow-unreadable-input-path")
     let bufferSizes: [UInt32] = [64, 128, 256, 512]
 
     guard let blackHole = DeviceDiscovery.find(nameContains: "BlackHole",
@@ -160,26 +192,65 @@ func runMeasure(_ arguments: [String]) {
 
     """)
 
+    // A run below the floor can never be marked reliable, so say so up front
+    // rather than letting every row read as a rejected measurement at the end
+    // (Task 8 review, D1).
+    if trials < LatencySweep.minimumValidTrials {
+        print("""
+        NOTE: --trials \(trials) is below the \(LatencySweep.minimumValidTrials)-trial reliability floor.
+        This exercises the whole pipeline, but no buffer size can be published however
+        well it goes. Use --trials \(LatencySweep.minimumValidTrials) or more for a figure that counts.
+
+        """)
+    }
+    if allowUnreadableInputPath {
+        print("""
+        WARNING: --allow-unreadable-input-path is in force. If any microphone input-path
+        property is unreadable it will be treated as 0, inflating every figure below by an
+        unknown amount. Rows measured this way are marked and must not be published.
+
+        """)
+    }
+
     do {
         let sweep = try LatencySweep(blackHole: blackHole, output: output,
-                                     microphone: microphone)
+                                     microphone: microphone,
+                                     allowUnreadableInputPath: allowUnreadableInputPath)
         let results = sweep.run(bufferSizes: bufferSizes, trialsPerSize: trials)
         print("")
         for result in results {
-            let warnings = bufferSizeWarnings(result)
-            guard let stats = result.statistics, result.reliable else {
-                print("buffer \(result.bufferFrames): UNRELIABLE — only \(result.validTrials)/\(result.attemptedTrials) trials valid")
-                for warning in warnings { print("  WARNING: \(warning)") }
-                continue
+            if result.reliable, let stats = result.statistics {
+                print(String(format: "buffer %4d: median %.1f ms  min %.1f  max %.1f  sd %.1f  (%d/%d valid, %@)",
+                             result.bufferFrames,
+                             stats.median * 1000, stats.minimum * 1000,
+                             stats.maximum * 1000, stats.standardDeviation * 1000,
+                             result.validTrials, result.attemptedTrials,
+                             result.verdict.description))
+            } else {
+                print("buffer \(result.bufferFrames): \(result.verdict)")
+                if let stats = result.statistics {
+                    // Shown for diagnosis, never as a result — the verdict
+                    // above says why these must not be read as a measurement.
+                    print(String(format: "  (diagnostic only, NOT a figure: median %.1f ms  min %.1f  max %.1f  sd %.1f)",
+                                 stats.median * 1000, stats.minimum * 1000,
+                                 stats.maximum * 1000, stats.standardDeviation * 1000))
+                }
             }
-            print(String(format: "buffer %4d: median %.1f ms  min %.1f  max %.1f  sd %.1f  (%d/%d valid)",
-                         result.bufferFrames,
-                         stats.median * 1000, stats.minimum * 1000,
-                         stats.maximum * 1000, stats.standardDeviation * 1000,
-                         result.validTrials, result.attemptedTrials))
-            print("  RT violations: \(result.safetyViolations)" +
-                  (result.safetyTrapOverflowed ? " (possible UNDERCOUNT, see warning below)" : ""))
-            for warning in warnings { print("  WARNING: \(warning)") }
+
+            // Printed for every row, published or not. The runs whose figures
+            // are in doubt are exactly the ones whose real-time safety and
+            // ring-buffer counters matter most, and both used to be visible
+            // only on the reliable branch (Task 8 review, I2 and I5).
+            if let engine = result.engine {
+                print("  RT violations: \(engine.safetyViolations)" +
+                      (engine.safetyTrapOverflowed ? " (possible UNDERCOUNT, see WARNING)" : ""))
+                print("  ring: \(engine.stats.overruns) overruns, " +
+                      "\(engine.stats.underruns) underruns, " +
+                      "\(engine.stats.ringFillFrames) frames standing fill")
+            } else {
+                print("  RT violations: not measured — no engine ran for this buffer size")
+            }
+            for warning in bufferSizeWarnings(result) { print("  WARNING: \(warning)") }
         }
     } catch {
         print(error)
@@ -203,7 +274,8 @@ case let other:
 
       devices     list CoreAudio devices with latency properties
       passthrough [--buffer N] [--seconds N] [--trap]   pass BlackHole -> XM5
-      measure [--trials N]                     sweep buffer sizes and measure latency
+      measure [--trials N] [--allow-unreadable-input-path]
+                  sweep buffer sizes and measure latency
     """)
     exit(other == nil ? 1 : 2)
 }

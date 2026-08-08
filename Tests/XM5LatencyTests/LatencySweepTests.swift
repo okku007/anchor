@@ -60,6 +60,43 @@ final class LatencySweepTests: XCTestCase {
         XCTAssertEqual(latency ?? -1, expected, accuracy: 1e-6)
     }
 
+    func testComputeLatencySecondsWithANonzeroEmitAnchor() {
+        // The three cases around this one all either leave `emitTicks` at 0 or
+        // expect `nil`, so every one of them still passes if the emit anchor's
+        // contribution is doubled or halved (Task 8 review, I6). Here the
+        // anchor is nonzero and load-bearing, and the expected value is hand-
+        // computed from the stated formula rather than from running the code:
+        //   elapsed = 0.45 - 0.20 + 500/44100 = 0.2613378684807256
+        //   latency = elapsed - 0.02 - 0.0003 = 0.2410378684807256
+        let sampleRate = 44100.0
+        let emitTicks = UInt64(HostTime.ticks(fromSeconds: 0.20).rounded())
+        let captureStartTicks = UInt64(HostTime.ticks(fromSeconds: 0.45).rounded())
+        let expected = (0.45 - 0.20 + 500.0 / sampleRate) - 0.02 - 0.0003
+
+        let latency = computeLatencySeconds(
+            emitTicks: emitTicks,
+            captureStartTicks: captureStartTicks,
+            peakOffsetFrames: 500,
+            sampleRate: sampleRate,
+            inputPathSeconds: 0.02,
+            acousticSeconds: 0.0003)
+
+        XCTAssertEqual(latency ?? -1, expected, accuracy: 1e-6)
+        XCTAssertEqual(latency ?? -1, 0.2410378684807256, accuracy: 1e-6)
+
+        // Pins the emit anchor's coefficient at exactly -1: doubling the
+        // anchor must move the answer by exactly -0.20 s, which no scaling
+        // error on that term can also satisfy.
+        let doubledAnchor = computeLatencySeconds(
+            emitTicks: emitTicks * 2,
+            captureStartTicks: captureStartTicks,
+            peakOffsetFrames: 500,
+            sampleRate: sampleRate,
+            inputPathSeconds: 0.02,
+            acousticSeconds: 0.0003)
+        XCTAssertEqual(doubledAnchor ?? -1, expected - 0.20, accuracy: 1e-6)
+    }
+
     func testComputeLatencySecondsRejectsNegativeResult() {
         // Emit "later" than the capture starts: elapsed is negative before
         // any subtraction. A negative result means the timing model is
@@ -228,5 +265,277 @@ final class LatencySweepTests: XCTestCase {
         XCTAssertTrue(description.contains("Built-in Microphone"))
         XCTAssertTrue(description.contains("safety"))
         XCTAssertTrue(description.contains("stream"))
+    }
+
+    // MARK: - The escape hatch and its remediation text (Task 8 review, I7)
+
+    func testInitSucceedsWithUnreadablePropertiesWhenTheEscapeHatchIsSet() {
+        // Refusing to run is the right default, but an operator who has
+        // checked the machine and still wants a figure must not be stuck with
+        // no way through. Rows measured this way are marked untrusted.
+        let mic = device(id: 3, name: "Built-in Microphone", inputChannels: 1,
+                         unreadableProperties: ["latency"])
+        XCTAssertNoThrow(try LatencySweep(
+            blackHole: device(id: 1, name: "BlackHole 2ch", outputChannels: 2),
+            output: device(id: 2, name: "WF-1000XM5", outputChannels: 2),
+            microphone: mic,
+            allowUnreadableInputPath: true))
+    }
+
+    func testUnreliableMicrophoneInputPathErrorTellsTheOperatorWhatToDo() {
+        // The likeliest real cause is a TCC microphone-permission denial for
+        // the terminal, which the operator cannot guess from "properties could
+        // not be read". The message must name it and name the escape hatch.
+        let description = LatencySweepError.unreliableMicrophoneInputPath(
+            name: "Built-in Microphone", unreadable: ["latency"]).description
+        XCTAssertTrue(description.contains("Privacy & Security"))
+        XCTAssertTrue(description.contains("Microphone"))
+        XCTAssertTrue(description.contains("--allow-unreadable-input-path"))
+    }
+
+    func testMicrophoneVanishedAfterStartErrorIsDistinctFromAnUnreadableOne() {
+        let description = LatencySweepError.microphoneVanishedAfterStart(
+            name: "Built-in Microphone").description
+        XCTAssertTrue(description.contains("Built-in Microphone"))
+        // No escape hatch is offered here: there is no partial reading to
+        // weigh, the device simply is not answering.
+        XCTAssertFalse(description.contains("--allow-unreadable-input-path"))
+    }
+
+    // MARK: - verifiedMicrophoneSnapshot (Task 8 review, I3)
+
+    func testVerifiedMicrophoneSnapshotReturnsTheLiveSnapshot() throws {
+        // The snapshot taken at `measure` startup is stale by the time capture
+        // is live: MicCapture.init may have moved the device to 44100 Hz and
+        // starting IO settles the buffer size and stream latency that
+        // inputPathSeconds sums. The live one must win.
+        let live = device(id: 3, name: "Built-in Microphone", inputChannels: 1)
+        let resolved = try verifiedMicrophoneSnapshot(live, fallbackName: "Built-in Microphone",
+                                                      allowUnreadable: false)
+        XCTAssertEqual(resolved.id, 3)
+    }
+
+    func testVerifiedMicrophoneSnapshotThrowsWhenTheLiveSnapshotIsUnreadable() {
+        // A device whose properties read cleanly before its capture stream
+        // started can stop answering once it is live; the guard has to apply
+        // to the snapshot actually used for the arithmetic, not only to the
+        // one checked in init.
+        let live = device(id: 3, name: "Built-in Microphone", inputChannels: 1,
+                          unreadableProperties: ["stream"])
+        XCTAssertThrowsError(try verifiedMicrophoneSnapshot(
+            live, fallbackName: "Built-in Microphone", allowUnreadable: false)
+        ) { error in
+            guard case LatencySweepError.unreliableMicrophoneInputPath(_, let unreadable) = error else {
+                return XCTFail("expected .unreliableMicrophoneInputPath, got \(error)")
+            }
+            XCTAssertEqual(unreadable, ["stream"])
+        }
+    }
+
+    func testVerifiedMicrophoneSnapshotHonoursTheEscapeHatch() throws {
+        let live = device(id: 3, name: "Built-in Microphone", inputChannels: 1,
+                          unreadableProperties: ["stream"])
+        let resolved = try verifiedMicrophoneSnapshot(live, fallbackName: "Built-in Microphone",
+                                                      allowUnreadable: true)
+        XCTAssertEqual(resolved.unreadableProperties, ["stream"])
+    }
+
+    func testVerifiedMicrophoneSnapshotThrowsWhenTheDeviceCannotBeDescribed() {
+        // Not the same failure as "some properties unreadable", and the escape
+        // hatch must not rescue it — there is nothing to fall back to.
+        XCTAssertThrowsError(try verifiedMicrophoneSnapshot(
+            nil, fallbackName: "Built-in Microphone", allowUnreadable: true)
+        ) { error in
+            guard case LatencySweepError.microphoneVanishedAfterStart(let name) = error else {
+                return XCTFail("expected .microphoneVanishedAfterStart, got \(error)")
+            }
+            XCTAssertEqual(name, "Built-in Microphone")
+        }
+    }
+
+    // MARK: - requiredConsensusTrials
+
+    func testRequiredConsensusTrialsRoundsUp() {
+        XCTAssertEqual(requiredConsensusTrials(validTrials: 7, fraction: 0.8), 6)
+        XCTAssertEqual(requiredConsensusTrials(validTrials: 10, fraction: 0.8), 8)
+        XCTAssertEqual(requiredConsensusTrials(validTrials: 20, fraction: 0.8), 16)
+        XCTAssertEqual(requiredConsensusTrials(validTrials: 3, fraction: 0.8), 3)
+    }
+
+    func testRequiredConsensusTrialsNeverDropsBelowOne() {
+        // A single-trial sample still has to agree with itself; 0 would make
+        // the gate vacuous for tiny samples.
+        XCTAssertEqual(requiredConsensusTrials(validTrials: 1, fraction: 0.8), 1)
+        XCTAssertEqual(requiredConsensusTrials(validTrials: 0, fraction: 0.8), 0)
+    }
+
+    // MARK: - The dispersion gate (Task 8 review, C1)
+    //
+    // Both cases below are real data from the first hardware sweep, and they
+    // pull in opposite directions: one must be rejected even though the
+    // outliers hold the centre, the other must be published even though one
+    // outlier blows the spread wide open.
+
+    func testDispersionGateRejectsBufferSixtyFourWhereTheOutliersAreTheMajority() {
+        // buffer 64: 706.6 ms (snr 24.8), 679.0 ms (snr 14.5), 290.0 ms (snr
+        // 32.0). Both outliers cleared the 10.0 SNR bar comfortably — they are
+        // confident correlations onto the XM5's own jitter-buffer re-priming,
+        // not weak ones — so no per-trial gate can catch them.
+        let sample = [0.7066, 0.6790, 0.2900]
+
+        // The trap this gate had to survive: the WRONG answer captured the
+        // centre. The median is 679.0 ms and the deviation about it is 27.6 ms
+        // — 4% — so a median-absolute-deviation gate would call this sample
+        // tight and publish a figure wrong by more than 2x.
+        XCTAssertEqual(statistics(sample)!.median, 0.6790, accuracy: 1e-9)
+        XCTAssertEqual(abs(0.7066 - 0.6790) / 0.6790, 0.0407, accuracy: 0.001)
+
+        // minimumValidTrials is lowered to 3 here on purpose, so the attempt
+        // floor cannot mask the agreement gate: even if three trials were
+        // enough to qualify, these three must not publish.
+        let verdict = reliabilityVerdict(latencies: sample, attemptedTrials: 3,
+                                         minimumValidTrials: 3)
+        guard case .trialsDisagree(let consensus, let valid, let required, _) = verdict else {
+            return XCTFail("expected .trialsDisagree, got \(verdict)")
+        }
+        XCTAssertEqual(consensus, 2)
+        XCTAssertEqual(valid, 3)
+        XCTAssertEqual(required, 3)
+    }
+
+    func testDispersionGateStillPublishesNineGoodTrialsPlusOneOutlier() {
+        // Nine trials near 290 ms and one near 900. A gate on raw spread fails
+        // this case: the single outlier pushes max - min past 200% of the
+        // median, which would discard a result nine independent trials agree
+        // on. This is the constraint that rules out every whole-sample spread
+        // statistic.
+        let sample = [0.2895, 0.2900, 0.2904, 0.2912, 0.2898,
+                      0.2906, 0.2921, 0.2889, 0.2903, 0.9000]
+        let stats = statistics(sample)!
+        XCTAssertGreaterThan((stats.maximum - stats.minimum) / stats.median, 2.0)
+
+        let verdict = reliabilityVerdict(latencies: sample, attemptedTrials: 10)
+        guard case .reliable(let consensus, let valid) = verdict else {
+            return XCTFail("expected .reliable, got \(verdict)")
+        }
+        XCTAssertEqual(consensus, 9)
+        XCTAssertEqual(valid, 10)
+        // And the published headline is the right one, not the outlier's.
+        XCTAssertEqual(stats.median * 1000, 290.35, accuracy: 0.5)
+    }
+
+    func testDispersionGateRejectsTheBufferSixtyFourPatternAtTheDefaultTrialCount() {
+        // C1's actual scenario: the observed 2-of-3 outlier rate carried onto
+        // the default --trials 10. Every trial survives rejection, so the old
+        // survival-only gate reported `reliable: true` with a median of 679 ms
+        // — a figure wrong by more than 2x with nothing flagging it.
+        let sample = [0.7066, 0.6790, 0.2900, 0.7066, 0.6790,
+                      0.2900, 0.7066, 0.6790, 0.2900, 0.7066]
+        XCTAssertEqual(sample.count, 10, "all ten survive rejection — survival is not agreement")
+        XCTAssertEqual(statistics(sample)!.median, 0.6790, accuracy: 1e-9)
+
+        let verdict = reliabilityVerdict(latencies: sample, attemptedTrials: 10)
+        guard case .trialsDisagree(let consensus, _, let required, _) = verdict else {
+            return XCTFail("expected .trialsDisagree, got \(verdict)")
+        }
+        XCTAssertEqual(consensus, 7)
+        XCTAssertEqual(required, 8)
+    }
+
+    func testDispersionGatePublishesATightTenTrialRun() {
+        // The gate must not be so strict that a genuinely good run cannot get
+        // through. These are buffer 128's real figures with plausible jitter.
+        let sample = [0.2917, 0.2917, 0.2916, 0.2921, 0.2913,
+                      0.2919, 0.2915, 0.2918, 0.2920, 0.2914]
+        let verdict = reliabilityVerdict(latencies: sample, attemptedTrials: 10)
+        XCTAssertEqual(verdict, .reliable(consensusTrials: 10, validTrials: 10))
+    }
+
+    // MARK: - Trials below the reliability floor (Task 8 review, D1)
+
+    func testTooFewTrialsAttemptedIsDistinctFromTooManyRejected() {
+        // `--trials 3` made reliability unsatisfiable by construction, and the
+        // old wording printed the result as `UNRELIABLE — only 3/3 trials
+        // valid`: a 100% success rate reported as a failure. The two causes
+        // must be separable by the operator.
+        let clean = [0.2900, 0.2910, 0.2905]
+        XCTAssertEqual(reliabilityVerdict(latencies: clean, attemptedTrials: 3),
+                       .tooFewTrialsAttempted(valid: 3, attempted: 3, required: 7))
+        XCTAssertEqual(reliabilityVerdict(latencies: clean, attemptedTrials: 10),
+                       .tooManyTrialsRejected(valid: 3, attempted: 10, required: 7))
+    }
+
+    func testTooFewTrialsAttemptedIsCheckedBeforeAgreement() {
+        // Even a sample that would also fail the agreement gate must report
+        // the attempt floor first: the operator's fix is different (raise
+        // --trials, not improve the setup).
+        let scattered = [0.7066, 0.6790, 0.2900]
+        XCTAssertEqual(reliabilityVerdict(latencies: scattered, attemptedTrials: 3),
+                       .tooFewTrialsAttempted(valid: 3, attempted: 3, required: 7))
+    }
+
+    func testTooFewTrialsAttemptedMessageDoesNotReadAsARejection() {
+        let text = ReliabilityVerdict
+            .tooFewTrialsAttempted(valid: 3, attempted: 3, required: 7).description
+        XCTAssertTrue(text.contains("is not a rejection"))
+        XCTAssertTrue(text.contains("--trials 7"))
+    }
+
+    func testTrialsDisagreeMessageExplainsThatSurvivalIsNotAgreement() {
+        let text = ReliabilityVerdict
+            .trialsDisagree(consensusTrials: 7, validTrials: 10,
+                            requiredConsensus: 8, relativeTolerance: 0.1).description
+        XCTAssertTrue(text.contains("NOT PUBLISHED"))
+        XCTAssertTrue(text.contains("Survival is not agreement"))
+        XCTAssertTrue(text.contains("10%"))
+    }
+
+    // MARK: - BufferSizeResult (Task 8 review, M2 and I5)
+
+    func testResultWithNoEngineReportsNoSafetyReadingRatherThanZero() {
+        // The catch path used to hardcode `safetyViolations: 0,
+        // safetyTrapOverflowed: false`, which is byte-for-byte what a
+        // genuinely clean run looks like. Once the RT count prints on every
+        // branch, that fabrication would be printed as if measured.
+        let result = BufferSizeResult(
+            bufferFrames: 64, actualOutputBufferFrames: nil, actualInputBufferFrames: nil,
+            outputDeviceName: "WF-1000XM5", inputDeviceName: "BlackHole 2ch",
+            statistics: nil, validTrials: 0, attemptedTrials: 10,
+            verdict: reliabilityVerdict(latencies: [], attemptedTrials: 10),
+            engine: nil, inputPathTrusted: true)
+        XCTAssertNil(result.safetyViolations)
+        XCTAssertNil(result.safetyTrapOverflowed)
+        XCTAssertFalse(result.reliable)
+    }
+
+    func testResultCarriesTheEngineCountersThatDiagnoseAScatteredRun() {
+        // overruns/underruns/ring fill were collected and thrown away; they
+        // are what would explain a trial that correlated confidently onto
+        // something other than the direct arrival.
+        let stats = PassthroughStats(overruns: 3, underruns: 5, framesIn: 100, framesOut: 90,
+                                     procCalls: 10, meanProcSeconds: 0.001,
+                                     maxProcSeconds: 0.002, ringFillFrames: 512)
+        let result = BufferSizeResult(
+            bufferFrames: 64, actualOutputBufferFrames: 64, actualInputBufferFrames: 64,
+            outputDeviceName: "WF-1000XM5", inputDeviceName: "BlackHole 2ch",
+            statistics: statistics([0.29, 0.29]), validTrials: 2, attemptedTrials: 10,
+            verdict: reliabilityVerdict(latencies: [0.29, 0.29], attemptedTrials: 10),
+            engine: EngineReading(safetyViolations: 2, safetyTrapOverflowed: true, stats: stats),
+            inputPathTrusted: true)
+        XCTAssertEqual(result.engine?.stats.overruns, 3)
+        XCTAssertEqual(result.engine?.stats.underruns, 5)
+        XCTAssertEqual(result.engine?.stats.ringFillFrames, 512)
+        XCTAssertEqual(result.safetyViolations, 2)
+        XCTAssertEqual(result.safetyTrapOverflowed, true)
+    }
+
+    func testReliableIsDerivedFromTheVerdictAndCannotDisagreeWithIt() {
+        let result = BufferSizeResult(
+            bufferFrames: 128, actualOutputBufferFrames: 128, actualInputBufferFrames: 128,
+            outputDeviceName: "WF-1000XM5", inputDeviceName: "BlackHole 2ch",
+            statistics: statistics([0.29]), validTrials: 1, attemptedTrials: 1,
+            verdict: .reliable(consensusTrials: 1, validTrials: 1),
+            engine: nil, inputPathTrusted: true)
+        XCTAssertTrue(result.reliable)
     }
 }

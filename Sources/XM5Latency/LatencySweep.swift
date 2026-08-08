@@ -7,11 +7,142 @@ public struct TrialOutcome {
     public let rejected: Bool
 }
 
+/// Everything that can only be read off a live `PassthroughEngine`.
+///
+/// Modelled as one optional aggregate rather than as individual fields on
+/// `BufferSizeResult` so that a row which never got far enough to start an
+/// engine cannot fabricate them (Task 8 review, M2). The catch path used to
+/// hardcode `safetyViolations: 0, safetyTrapOverflowed: false`, which is
+/// byte-for-byte what a genuinely clean run looks like — an instrument
+/// reporting zero because it was never switched on. `nil` here says "not
+/// measured" and prints as such.
+public struct EngineReading {
+    public let safetyViolations: UInt32
+    /// True if the real-time thread table overflowed while the trap was armed
+    /// — see `PassthroughEngine.safetyTrapOverflowed`. When true,
+    /// `safetyViolations` may be an undercount and must not be reported as a
+    /// clean pass.
+    public let safetyTrapOverflowed: Bool
+    /// Ring-buffer and IOProc counters for this buffer size. Carried through
+    /// rather than discarded (Task 8 review, I5): overruns, underruns and
+    /// standing ring fill are the numbers that diagnose a trial whose
+    /// correlation landed somewhere other than the direct arrival, which is
+    /// exactly the failure `consensusCount` exists to catch but cannot
+    /// explain.
+    public let stats: PassthroughStats
+}
+
+/// Why a buffer size's figure may — or may not — be published.
+///
+/// A bare `reliable: Bool` could not distinguish the three ways a row fails,
+/// and two of them were being printed identically: a run of `--trials 3`
+/// reported `UNRELIABLE — only 3/3 trials valid`, calling a 100% success rate
+/// a failure (Task 8 review, D1).
+public enum ReliabilityVerdict: Equatable, CustomStringConvertible {
+
+    /// Enough trials survived, and enough of the survivors agree.
+    case reliable(consensusTrials: Int, validTrials: Int)
+
+    /// Fewer trials were *attempted* than the bar requires, so no run at this
+    /// setting could have qualified however well it went. This is an operator
+    /// choice (a deliberately short smoke run), not a measurement failure, and
+    /// must not be reported as one.
+    case tooFewTrialsAttempted(valid: Int, attempted: Int, required: Int)
+
+    /// Enough were attempted, but too few produced a usable correlation.
+    case tooManyTrialsRejected(valid: Int, attempted: Int, required: Int)
+
+    /// Enough trials survived rejection, but they do not describe the same
+    /// event — see `consensusCount(_:relativeTolerance:)`.
+    case trialsDisagree(consensusTrials: Int, validTrials: Int,
+                        requiredConsensus: Int, relativeTolerance: Double)
+
+    public var description: String {
+        switch self {
+        case .reliable(let consensus, let valid):
+            return "\(consensus) of \(valid) valid trials agree"
+        case .tooFewTrialsAttempted(let valid, let attempted, let required):
+            return """
+            NOT PUBLISHED — \(valid)/\(attempted) trials valid, which is not a \
+            rejection: reliability needs at least \(required) attempts, so no run at \
+            --trials \(attempted) can qualify. Re-run with --trials \(required) or more \
+            for a figure that counts.
+            """
+        case .tooManyTrialsRejected(let valid, let attempted, let required):
+            return """
+            NOT PUBLISHED — only \(valid) of \(attempted) trials produced a usable \
+            correlation and reliability needs at least \(required). Hold one earbud \
+            closer to the microphone and keep the room quiet.
+            """
+        case .trialsDisagree(let consensus, let valid, let required, let tolerance):
+            return String(
+                format: """
+                NOT PUBLISHED — %d trials survived rejection but only %d of them agree \
+                to within %.0f%% of one another, and %d must. Survival is not agreement: \
+                a confident correlation onto something other than the direct arrival \
+                clears every per-trial gate, so a sample this scattered has no \
+                trustworthy centre — the median below may be the wrong peak, not the \
+                right one.
+                """,
+                valid, consensus, tolerance * 100, required)
+        }
+    }
+}
+
+/// Number of agreeing trials required out of `validTrials`, rounded up.
+///
+/// The `1e-9` slack keeps an exact product (0.8 × 10 = 8) from rounding up to
+/// 9 on any platform where the multiplication lands a hair above the integer.
+/// Never below 1, so a single-trial sample still has to agree with itself.
+func requiredConsensusTrials(validTrials: Int, fraction: Double) -> Int {
+    guard validTrials > 0 else { return 0 }
+    let raw = (fraction * Double(validTrials) - 1e-9).rounded(.up)
+    return max(1, Int(raw))
+}
+
+/// Decides whether a buffer size's surviving trials may be published as a
+/// figure, and if not, which of the three distinct failures occurred.
+///
+/// Order matters. "Too few attempted" is checked first because it is not a
+/// measurement outcome at all — it is the operator asking for fewer trials
+/// than the bar needs, and reporting it as a rejection is what produced the
+/// self-contradictory `only 3/3 trials valid` line.
+///
+/// `minimumValidTrials`, `relativeTolerance` and `requiredFraction` are
+/// parameters rather than reads of `LatencySweep`'s statics so a test can pin
+/// the agreement gate on a three-trial sample without the attempt floor
+/// masking it.
+func reliabilityVerdict(
+    latencies: [Double],
+    attemptedTrials: Int,
+    minimumValidTrials: Int = LatencySweep.minimumValidTrials,
+    relativeTolerance: Double = LatencySweep.consensusRelativeTolerance,
+    requiredFraction: Double = LatencySweep.consensusFraction
+) -> ReliabilityVerdict {
+    let valid = latencies.count
+    guard attemptedTrials >= minimumValidTrials else {
+        return .tooFewTrialsAttempted(valid: valid, attempted: attemptedTrials,
+                                      required: minimumValidTrials)
+    }
+    guard valid >= minimumValidTrials else {
+        return .tooManyTrialsRejected(valid: valid, attempted: attemptedTrials,
+                                      required: minimumValidTrials)
+    }
+    let consensus = consensusCount(latencies, relativeTolerance: relativeTolerance)
+    let required = requiredConsensusTrials(validTrials: valid, fraction: requiredFraction)
+    guard consensus >= required else {
+        return .trialsDisagree(consensusTrials: consensus, validTrials: valid,
+                               requiredConsensus: required,
+                               relativeTolerance: relativeTolerance)
+    }
+    return .reliable(consensusTrials: consensus, validTrials: valid)
+}
+
 public struct BufferSizeResult {
     public let bufferFrames: UInt32
-    /// The buffer size actually observed on the output device once the
-    /// engine was running, read back via `DeviceDiscovery.describe` rather
-    /// than trusted from the request.
+    /// The buffer size actually observed on the OUTPUT device (the earbuds)
+    /// once the engine was running, read back via `DeviceDiscovery.describe`
+    /// rather than trusted from the request.
     ///
     /// `DeviceDiscovery.setBufferFrameSize` returning `true` only means the
     /// HAL *accepted* the request — CoreAudio can still clamp it to whatever
@@ -22,22 +153,46 @@ public struct BufferSizeResult {
     /// the same actual configuration under different labels. `nil` means the
     /// read-back itself failed (including: construction never got far enough
     /// to start the engine).
-    public let actualBufferFrames: UInt32?
+    public let actualOutputBufferFrames: UInt32?
+    /// The same read-back on the INPUT device (BlackHole).
+    ///
+    /// `PassthroughEngine.init` sets the buffer size on *both* devices, so
+    /// reading back only one half leaves the other free to diverge silently
+    /// (Task 8 review, I1). That is not hypothetical: the first hardware
+    /// sweep varied by only 7.0 ms across 64 → 512 frames where the chain
+    /// model predicts 15–25 ms, and "one of the two devices clamped and never
+    /// actually varied" is a leading explanation that reading a single half
+    /// could not have distinguished from a genuine result.
+    public let actualInputBufferFrames: UInt32?
+    public let outputDeviceName: String
+    public let inputDeviceName: String
     public let statistics: Statistics?
     public let validTrials: Int
     public let attemptedTrials: Int
-    /// False when too few trials survived to publish a figure.
-    public let reliable: Bool
-    public let safetyViolations: UInt32
-    /// True if the real-time thread table overflowed while the trap was
-    /// armed for this buffer size — see `PassthroughEngine.safetyTrapOverflowed`.
-    /// When true, `safetyViolations` may be an undercount and must not be
-    /// reported as a clean pass.
-    public let safetyTrapOverflowed: Bool
+    /// Whether this row may be published, and if not, why not.
+    public let verdict: ReliabilityVerdict
+    /// Live-engine counters, or `nil` when no engine ran for this row.
+    public let engine: EngineReading?
+    /// False when the sweep was told to proceed despite an unreadable
+    /// microphone input-path property (`--allow-unreadable-input-path`).
+    /// Every latency in this row is then inflated by an unknown amount.
+    public let inputPathTrusted: Bool
+
+    /// False when too few trials survived — or too few of the survivors
+    /// agreed — to publish a figure. Derived from `verdict` so the two can
+    /// never disagree.
+    public var reliable: Bool {
+        if case .reliable = verdict { return true }
+        return false
+    }
+
+    /// `nil` when no engine ran for this row — see `EngineReading`.
+    public var safetyViolations: UInt32? { engine?.safetyViolations }
+    /// `nil` when no engine ran for this row — see `EngineReading`.
+    public var safetyTrapOverflowed: Bool? { engine?.safetyTrapOverflowed }
 }
 
-/// Thrown by `LatencySweep.init` when the sweep cannot trust the numbers it
-/// would produce.
+/// Thrown by `LatencySweep` when it cannot trust the numbers it would produce.
 public enum LatencySweepError: Error, CustomStringConvertible {
     /// `inputPathSeconds(_:)` sums the microphone's latency, safety-offset,
     /// stream-latency, and buffer-size properties, and every trial subtracts
@@ -51,6 +206,12 @@ public enum LatencySweepError: Error, CustomStringConvertible {
     /// number nobody can trust.
     case unreliableMicrophoneInputPath(name: String, unreadable: [String])
 
+    /// The microphone could not be described at all once its capture IOProc
+    /// was live. Distinct from the case above: there is no partial reading to
+    /// weigh, the device simply is not answering, so there is nothing for
+    /// `--allow-unreadable-input-path` to let through.
+    case microphoneVanishedAfterStart(name: String)
+
     public var description: String {
         switch self {
         case .unreliableMicrophoneInputPath(let name, let unreadable):
@@ -59,6 +220,30 @@ public enum LatencySweepError: Error, CustomStringConvertible {
             \(unreadable.joined(separator: ", ")) unreadable. inputPathSeconds(...) \
             would default these to 0, silently inflating every reported latency by an \
             unknown amount. Refusing to run rather than publish a figure nobody can trust.
+
+            What to do:
+              1. The likeliest cause is macOS blocking microphone access for whatever \
+            you are running this from. Open System Settings -> Privacy & Security -> \
+            Microphone and switch on your terminal (or Xcode). If a permission prompt \
+            appeared and was dismissed, that denial is remembered — you have to grant it \
+            here. Quit and reopen the terminal afterwards; the permission is read at \
+            process start.
+              2. Failing that, confirm the microphone is still present and selectable \
+            with `xm5-latency devices`. (An input-only device always shows \
+            `stream: (unreadable)` in that listing — it is described at output scope \
+            there, so ignore that one line; the sweep reads the input scope.)
+              3. If you have checked both and want a figure anyway, re-run with \
+            --allow-unreadable-input-path. The sweep will then proceed with the \
+            unreadable properties treated as 0 and every row marked untrusted. Those \
+            numbers are inflated by an unknown amount and must not be published as a \
+            measurement.
+            """
+        case .microphoneVanishedAfterStart(let name):
+            return """
+            \(name) could not be described at all after its capture stream started — \
+            the HAL is no longer answering property queries for it. This is not a \
+            partial reading that could be worked around; the device has most likely \
+            been disconnected or reassigned mid-run. Reconnect it and start over.
             """
         }
     }
@@ -115,6 +300,30 @@ public func findBuiltInMicrophone(excludingNameContaining excluded: String = "WF
         }
     }
     return nil
+}
+
+/// Validates the microphone snapshot re-taken once its capture IOProc is live,
+/// and returns the snapshot the trial arithmetic must use.
+///
+/// The pre-start snapshot cannot be used for `inputPathSeconds`: it is taken
+/// before `MicCapture.init` has moved the device to 44100 Hz and before
+/// starting IO settles its buffer size and stream latency, so a first run can
+/// subtract a stale input path and inflate its figure by roughly 3.5 ms,
+/// non-reproducibly (Task 8 review, I3).
+///
+/// Factored out of `LatencySweep.runOne` so both refusals are testable without
+/// a live device.
+func verifiedMicrophoneSnapshot(_ redescribed: AudioDeviceInfo?,
+                                fallbackName: String,
+                                allowUnreadable: Bool) throws -> AudioDeviceInfo {
+    guard let redescribed else {
+        throw LatencySweepError.microphoneVanishedAfterStart(name: fallbackName)
+    }
+    guard redescribed.unreadableProperties.isEmpty || allowUnreadable else {
+        throw LatencySweepError.unreliableMicrophoneInputPath(
+            name: redescribed.name, unreadable: redescribed.unreadableProperties)
+    }
+    return redescribed
 }
 
 /// True when both host-time stamps look like they came from a real
@@ -181,6 +390,33 @@ public final class LatencySweep {
 
     public static let snrThreshold: Float = 10.0
     public static let minimumValidTrials = 7
+
+    /// How far apart two trials may sit and still count as describing the same
+    /// arrival, as a fraction of the figure itself. See
+    /// `consensusCount(_:relativeTolerance:)`.
+    ///
+    /// 10% is deliberately generous. The first hardware sweep's clean trials
+    /// varied by under 2 ms on ~290 ms within a buffer size (0.7%) and by 7 ms
+    /// across all four (2.4%), so this leaves roughly an order of magnitude of
+    /// headroom for real link jitter. It does *not* need to be tight enough to
+    /// separate that sweep's two mis-correlations from each other (679.0 and
+    /// 706.6 ms differ by 4%) — `consensusFraction` is what rejects those.
+    public static let consensusRelativeTolerance = 0.10
+
+    /// Fraction of the surviving trials that must agree before a figure is
+    /// published.
+    ///
+    /// Pinned by two real samples pulling in opposite directions:
+    ///   - `[706.6, 679.0, 290.0]` ms, measured at buffer 64. The two
+    ///     mis-correlations are the *majority*, so every statistic taken about
+    ///     the centre says the sample is tight. Its largest agreeing subset is
+    ///     2 of 3 — 67% — and it must not publish.
+    ///   - nine trials near 290 ms plus one near 900 ms. Its largest agreeing
+    ///     subset is 9 of 10 — 90% — and it must still publish 290.
+    /// 0.8 is the bar between them, and gives whole-trial thresholds that read
+    /// sensibly: 6 of 7, 8 of 10, 16 of 20.
+    public static let consensusFraction = 0.8
+
     /// Assumed earbud-to-microphone spacing, and the speed of sound.
     public static let acousticDistanceMetres = 0.10
     public static let speedOfSound = 343.0
@@ -190,17 +426,24 @@ public final class LatencySweep {
     private let microphone: AudioDeviceInfo
     private let sampleRate: Double
     private let chirp: [Float]
+    /// Escape hatch for the input-path guard (Task 8 review, I7). Off by
+    /// default; every row measured with it on is marked `inputPathTrusted:
+    /// false` and warned about, because the resulting figures are inflated by
+    /// an unknown amount.
+    private let allowUnreadableInputPath: Bool
 
     public init(blackHole: AudioDeviceInfo,
                 output: AudioDeviceInfo,
                 microphone: AudioDeviceInfo,
-                sampleRate: Double = 44100) throws {
+                sampleRate: Double = 44100,
+                allowUnreadableInputPath: Bool = false) throws {
         // Every trial subtracts inputPathSeconds(microphone) from the
         // acoustic measurement (see computeLatencySeconds above). If any of
         // the four properties behind that sum were unreadable, the
         // subtraction is silently using a fabricated 0 — refuse to run
         // rather than publish an inflated figure with no visible symptom.
-        guard microphone.unreadableProperties.isEmpty else {
+        // The operator can override this deliberately; nothing else can.
+        guard microphone.unreadableProperties.isEmpty || allowUnreadableInputPath else {
             throw LatencySweepError.unreliableMicrophoneInputPath(
                 name: microphone.name, unreadable: microphone.unreadableProperties)
         }
@@ -209,6 +452,7 @@ public final class LatencySweep {
         self.output = output
         self.microphone = microphone
         self.sampleRate = sampleRate
+        self.allowUnreadableInputPath = allowUnreadableInputPath
         self.chirp = Chirp.generate(sampleRate: sampleRate, duration: 0.005,
                                     startHz: 2000, endHz: 8000)
     }
@@ -234,24 +478,22 @@ public final class LatencySweep {
             defer { engine.stop() }
 
             // `setBufferFrameSize` only means the HAL accepted the request —
-            // read back what actually took effect. Read from the OUTPUT
-            // (XM5) device rather than BlackHole: it is the real Bluetooth
-            // endpoint and by far the more likely of the two to clamp a
-            // requested size to its own supported range, since BlackHole is
-            // a virtual loopback driver that in practice accepts whatever
-            // size it is configured with. It is also the device whose IOProc
-            // cadence actually gates delivery into the acoustic path this
-            // sweep measures, which is what a buffer-size sweep is about.
-            let actualBufferFrames = DeviceDiscovery.describe(
+            // read back what actually took effect, on BOTH devices.
+            // `PassthroughEngine.init` sets the size on each of them, so
+            // reading one half leaves the other free to clamp silently: a
+            // sweep whose rows barely differ is exactly what "only one device
+            // actually varied" looks like from the outside (Task 8 review, I1).
+            // `DeviceDiscovery.describe` reads the buffer size at global scope
+            // whichever scope it is handed — it is a device-wide property — so
+            // the scopes below only pick the direction of the other fields.
+            let actualOutput = DeviceDiscovery.describe(
                 id: output.id, scope: kAudioObjectPropertyScopeOutput)?.bufferFrameSize
-            if let actualBufferFrames, actualBufferFrames != bufferFrames {
-                print("  buffer \(bufferFrames): WARNING — HAL is actually running " +
-                      "\(actualBufferFrames) frames on \(output.name); this row does not " +
-                      "measure what its \(bufferFrames)-frame label claims")
-            } else if actualBufferFrames == nil {
-                print("  buffer \(bufferFrames): WARNING — could not read back the actual " +
-                      "buffer size on \(output.name) after starting")
-            }
+            let actualInput = DeviceDiscovery.describe(
+                id: blackHoleInput.id, scope: kAudioObjectPropertyScopeInput)?.bufferFrameSize
+            reportBufferReadBack(requested: bufferFrames, actual: actualOutput,
+                                 deviceName: output.name)
+            reportBufferReadBack(requested: bufferFrames, actual: actualInput,
+                                 deviceName: blackHoleInput.name)
 
             let click = try ClickSource(device: blackHole, sampleRate: sampleRate, chirp: chirp)
             try click.start()
@@ -262,6 +504,26 @@ public final class LatencySweep {
             try capture.start()
             defer { capture.stop() }
 
+            // Re-describe the microphone now that its capture stream is live:
+            // MicCapture.init may have moved it to 44100 Hz, and starting IO
+            // settles the buffer size and stream latency that inputPathSeconds
+            // sums. The snapshot taken at `measure` startup is stale by this
+            // point (Task 8 review, I3).
+            let liveMicrophone = try verifiedMicrophoneSnapshot(
+                DeviceDiscovery.describe(id: microphone.id,
+                                         scope: kAudioObjectPropertyScopeInput),
+                fallbackName: microphone.name,
+                allowUnreadable: allowUnreadableInputPath)
+            let staleInputPath = inputPathSeconds(microphone)
+            let liveInputPath = inputPathSeconds(liveMicrophone)
+            if liveInputPath != staleInputPath {
+                print(String(format: "  buffer %4d: %@'s input path reads %.2f ms with capture " +
+                                     "live, not the %.2f ms measured before it started; using " +
+                                     "the live figure",
+                             bufferFrames, liveMicrophone.name,
+                             liveInputPath * 1000, staleInputPath * 1000))
+            }
+
             // Let the chain settle before the first trial; the first buffers
             // after a Bluetooth device starts are not representative.
             Thread.sleep(forTimeInterval: 1.0)
@@ -270,7 +532,8 @@ public final class LatencySweep {
             var consecutiveRejections = 0
 
             for trial in 0..<trials {
-                let outcome = runTrial(click: click, capture: capture)
+                let outcome = runTrial(click: click, capture: capture,
+                                       microphone: liveMicrophone)
                 if let latency = outcome.latencySeconds, !outcome.rejected {
                     latencies.append(latency)
                     consecutiveRejections = 0
@@ -290,26 +553,64 @@ public final class LatencySweep {
                 Thread.sleep(forTimeInterval: 0.3 + Double.random(in: 0...0.2))
             }
 
+            // Read every live-engine counter BEFORE returning: the `defer`s
+            // above tear the engine down on the way out of this scope, and
+            // `rt_trap_uninstall` leaves the violation count in place but the
+            // ring buffer does not survive.
+            let reading = EngineReading(safetyViolations: engine.safetyViolations,
+                                        safetyTrapOverflowed: engine.safetyTrapOverflowed,
+                                        stats: engine.stats)
+
             return BufferSizeResult(
                 bufferFrames: bufferFrames,
-                actualBufferFrames: actualBufferFrames,
+                actualOutputBufferFrames: actualOutput,
+                actualInputBufferFrames: actualInput,
+                outputDeviceName: output.name,
+                inputDeviceName: blackHoleInput.name,
                 statistics: statistics(latencies),
                 validTrials: latencies.count,
                 attemptedTrials: trials,
-                reliable: latencies.count >= Self.minimumValidTrials,
-                safetyViolations: engine.safetyViolations,
-                safetyTrapOverflowed: engine.safetyTrapOverflowed
+                verdict: reliabilityVerdict(latencies: latencies, attemptedTrials: trials),
+                engine: reading,
+                inputPathTrusted: liveMicrophone.unreadableProperties.isEmpty
             )
         } catch {
             print("  buffer \(bufferFrames): \(error)")
-            return BufferSizeResult(bufferFrames: bufferFrames, actualBufferFrames: nil,
-                                    statistics: nil, validTrials: 0, attemptedTrials: trials,
-                                    reliable: false, safetyViolations: 0,
-                                    safetyTrapOverflowed: false)
+            return BufferSizeResult(
+                bufferFrames: bufferFrames,
+                actualOutputBufferFrames: nil,
+                actualInputBufferFrames: nil,
+                outputDeviceName: output.name,
+                inputDeviceName: blackHole.name,
+                statistics: nil,
+                validTrials: 0,
+                attemptedTrials: trials,
+                verdict: reliabilityVerdict(latencies: [], attemptedTrials: trials),
+                // Not "zero violations" — no engine ever ran, so there is
+                // nothing to report and nothing that may be read as a clean
+                // pass (Task 8 review, M2).
+                engine: nil,
+                // Nothing was measured, so there is no input path to vouch
+                // for. Report untrusted whenever the escape hatch was in
+                // force rather than claiming a trust this row never earned.
+                inputPathTrusted: !allowUnreadableInputPath
+            )
         }
     }
 
-    private func runTrial(click: ClickSource, capture: MicCapture) -> TrialOutcome {
+    private func reportBufferReadBack(requested: UInt32, actual: UInt32?, deviceName: String) {
+        if let actual, actual != requested {
+            print("  buffer \(requested): WARNING — HAL is actually running " +
+                  "\(actual) frames on \(deviceName); this row does not " +
+                  "measure what its \(requested)-frame label claims")
+        } else if actual == nil {
+            print("  buffer \(requested): WARNING — could not read back the actual " +
+                  "buffer size on \(deviceName) after starting")
+        }
+    }
+
+    private func runTrial(click: ClickSource, capture: MicCapture,
+                          microphone: AudioDeviceInfo) -> TrialOutcome {
         capture.beginCapture()
         click.fire()
 
