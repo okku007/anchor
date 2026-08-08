@@ -258,8 +258,28 @@ func runMeasure(_ arguments: [String]) {
     }
 }
 
+/// Warns when a soak row's actual buffer size diverges from what it
+/// requested, or could not be read back at all — mirrors
+/// `LatencySweep.reportBufferReadBack` (Task 9 fix round 1, I2): a clamped
+/// device would otherwise leave a row's label describing a configuration the
+/// hardware never actually ran, with no visible symptom.
+func reportSoakBufferReadBack(requested: UInt32, actual: UInt32?, deviceName: String) {
+    if let actual, actual != requested {
+        print("  WARNING: requested \(requested) frames but \(deviceName) is actually " +
+              "running \(actual) — this row does not measure what its \(requested)-frame " +
+              "label claims")
+    } else if actual == nil {
+        print("  WARNING: could not read back the actual buffer size on \(deviceName)")
+    }
+}
+
 func runSoakCommand(_ arguments: [String]) {
-    let seconds = Double(intOption(arguments, "--seconds", default: 60))
+    let secondsOption = intOption(arguments, "--seconds", default: 60)
+    guard secondsOption > 0 else {
+        print("invalid --seconds value: \(secondsOption) (must be a positive integer)")
+        exit(6)
+    }
+    let seconds = Double(secondsOption)
     let bufferSizes: [UInt32] = [64, 128, 256, 512]
 
     guard let input = DeviceDiscovery.find(nameContains: "BlackHole",
@@ -278,18 +298,31 @@ func runSoakCommand(_ arguments: [String]) {
         do {
             let result = try runSoak(input: input, output: output,
                                      bufferFrames: bufferFrames, seconds: seconds)
-            print(String(format: "buffer %4d: over %d  under %d  drift %+.1f ppm  load %.1f%%  max %.1f µs  RT violations %d",
+            // "not measured" rather than a fabricated 0 — reachable when too
+            // few samples were taken to fit a line, or the actual buffer size
+            // could not be read back (Task 9 fix round 1, I3).
+            let driftText = result.driftPPM.map { String(format: "%+.1f ppm", $0) } ?? "not measured"
+            let loadText = result.procLoadPercent.map { String(format: "%.1f%%", $0) } ?? "not measured"
+            print(String(format: "buffer %4d: over %d  under %d  drift %@  load %@  max %.1f µs  RT violations %d%@",
                          result.bufferFrames, result.overruns, result.underruns,
-                         result.driftPPM, result.procLoadPercent,
-                         result.maxProcSeconds * 1e6, result.safetyViolations))
+                         driftText, loadText, result.maxProcSeconds * 1e6, result.safetyViolations,
+                         result.safetyTrapOverflowed ? " (possible UNDERCOUNT, see WARNING)" : ""))
             // The trap tracks a fixed-size table of thread IDs; a reported 0
-            // after an overflow means "we stopped counting", not "clean" —
-            // never let the row above read as a pass on its own (Task 8
-            // review, I2 and M2).
+            // after an overflow means "we stopped counting", not "clean". The
+            // marker is on the number itself (so the row cannot be copy-
+            // pasted without it) AND on this line beneath it, matching
+            // `runMeasure`'s convention exactly (Task 9 fix round 1, M1;
+            // Task 8 review I2/M2).
             if result.safetyTrapOverflowed {
                 print("  WARNING: RT thread table overflowed — the RT violations count above " +
                       "may be an undercount and must not be read as a clean pass")
             }
+            reportSoakBufferReadBack(requested: result.bufferFrames,
+                                     actual: result.actualOutputBufferFrames,
+                                     deviceName: output.name)
+            reportSoakBufferReadBack(requested: result.bufferFrames,
+                                     actual: result.actualInputBufferFrames,
+                                     deviceName: input.name)
         } catch {
             print("buffer \(bufferFrames): \(error)")
         }
