@@ -329,6 +329,82 @@ func runSoakCommand(_ arguments: [String]) {
     }
 }
 
+/// The gate before the gate (Task 10): points the whole measurement harness
+/// at the built-in speakers, a path whose delay is known to be small, and
+/// checks it recovers a plausible number. If it cannot, `runMeasure`'s
+/// Bluetooth figure means nothing.
+func runSelfTest(_ arguments: [String]) -> SelfTestResult {
+    let trials = intOption(arguments, "--trials", default: 10)
+    guard trials > 0 else {
+        print("invalid --trials value: \(trials) (must be a positive integer)")
+        exit(6)
+    }
+
+    guard let blackHole = DeviceDiscovery.find(nameContains: "BlackHole",
+                                               scope: kAudioObjectPropertyScopeOutput) else {
+        print("BlackHole 2ch not found.")
+        exit(3)
+    }
+    guard let speakers = findBuiltInSpeakers() else {
+        print("Built-in speakers not found.")
+        exit(8)
+    }
+    guard let microphone = findBuiltInMicrophone() else {
+        print("Built-in microphone not found.")
+        exit(6)
+    }
+
+    print("""
+    Self-test: \(blackHole.name) -> \(speakers.name), captured on \(microphone.name).
+    Set the system volume to roughly half and keep the room quiet.
+
+    """)
+
+    do {
+        let sweep = try LatencySweep(blackHole: blackHole, output: speakers,
+                                     microphone: microphone)
+        let results = sweep.run(bufferSizes: [256], trialsPerSize: trials)
+        guard let row = results.first else {
+            print("selftest: no result produced.")
+            exit(5)
+        }
+        let result = evaluateSelfTest(row.statistics, verdict: row.verdict)
+
+        if let stats = result.statistics {
+            print(String(format: "\nself-test: median %.1f ms  sd %.1f ms  (%d valid)",
+                         stats.median * 1000, stats.standardDeviation * 1000,
+                         stats.sampleCount))
+        }
+        if result.passed {
+            print("PASS — the measurement rig is trustworthy.")
+        } else {
+            // Two distinct conditions, reported separately: a ceiling miss
+            // and disagreeing trials are different problems with different
+            // remedies, and a bare FAIL that conflates them sends the
+            // operator down the wrong path (human-partner ruling).
+            print("FAIL — the rig did not recover a trustworthy built-in-speaker latency:")
+            if !result.ceilingCleared {
+                if let stats = result.statistics {
+                    print(String(format: "  median %.1f ms does not clear the %d ms ceiling — " +
+                                 "a genuine built-in-speaker path should land in the low tens " +
+                                 "of milliseconds.",
+                                 stats.median * 1000, Int(result.ceilingSeconds * 1000)))
+                } else {
+                    print("  no trial produced a usable latency figure at all.")
+                }
+            }
+            if !result.trialsAgree {
+                print("  \(result.verdict.description)")
+            }
+            print("\nDo not trust any Bluetooth figure until this passes.")
+        }
+        return result
+    } catch {
+        print(error)
+        exit(5)
+    }
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 switch arguments.first {
@@ -340,6 +416,8 @@ case "measure":
     runMeasure(arguments)
 case "soak":
     runSoakCommand(arguments)
+case "selftest":
+    _ = runSelfTest(arguments)
 case let other:
     if let other { print("unknown command: \(other)") }
     print("""
@@ -350,6 +428,7 @@ case let other:
       measure [--trials N] [--allow-unreadable-input-path]
                   sweep buffer sizes and measure latency
       soak [--seconds N]                       dropouts, clock drift, IOProc load
+      selftest [--trials N]                    validate the rig against built-in speakers
     """)
     exit(other == nil ? 1 : 2)
 }

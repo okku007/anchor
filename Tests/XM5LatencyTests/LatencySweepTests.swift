@@ -538,4 +538,110 @@ final class LatencySweepTests: XCTestCase {
             engine: nil, inputPathTrusted: true)
         XCTAssertTrue(result.reliable)
     }
+
+    // MARK: - evaluateSelfTest (Task 10; human-partner ruling: pass requires
+    // BOTH the ceiling AND trial agreement, not the ceiling alone)
+
+    func testEvaluateSelfTestPassesWhenUnderCeilingAndTrialsAgree() {
+        let stats = statistics([0.020, 0.021, 0.019, 0.020, 0.021,
+                                0.020, 0.019])!
+        let verdict = ReliabilityVerdict.reliable(consensusTrials: 7, validTrials: 7)
+
+        let result = evaluateSelfTest(stats, verdict: verdict)
+
+        XCTAssertTrue(result.passed)
+        XCTAssertTrue(result.ceilingCleared)
+        XCTAssertTrue(result.trialsAgree)
+    }
+
+    func testEvaluateSelfTestFailsOnCeilingAloneWhenTrialsStillAgree() {
+        // 340 ms median, but the trials agree with each other — the ceiling
+        // is the only broken condition, and the result must say so, not just
+        // report a bare failure.
+        let stats = statistics([0.340, 0.341, 0.339, 0.340, 0.341,
+                                0.340, 0.339])!
+        let verdict = ReliabilityVerdict.reliable(consensusTrials: 7, validTrials: 7)
+
+        let result = evaluateSelfTest(stats, verdict: verdict)
+
+        XCTAssertFalse(result.passed)
+        XCTAssertFalse(result.ceilingCleared, "the 340 ms median must be the reason this fails")
+        XCTAssertTrue(result.trialsAgree, "trial agreement is not the broken condition here")
+    }
+
+    func testEvaluateSelfTestFailsOnDisagreementAloneWhenMedianIsUnderCeiling() {
+        // Median comfortably under the ceiling, but the trials do not agree
+        // with each other — exactly the data Task 8's reliability gate exists
+        // to reject, and the brief's original `passed = median < ceiling`
+        // would have printed PASS on it. Chosen so the median itself clears
+        // the ceiling on its own, isolating disagreement as the sole broken
+        // condition.
+        let stats = statistics([0.020, 0.021, 0.090])!
+        let verdict = ReliabilityVerdict.trialsDisagree(
+            consensusTrials: 2, validTrials: 3, requiredConsensus: 3, relativeTolerance: 0.10)
+
+        let result = evaluateSelfTest(stats, verdict: verdict)
+
+        XCTAssertFalse(result.passed)
+        XCTAssertTrue(result.ceilingCleared, "the median is under the ceiling; that is not the failure")
+        XCTAssertFalse(result.trialsAgree, "trial disagreement must be the reason this fails")
+    }
+
+    func testEvaluateSelfTestFailsOnNilStatistics() {
+        let verdict = ReliabilityVerdict.tooManyTrialsRejected(valid: 2, attempted: 10, required: 7)
+
+        let result = evaluateSelfTest(nil, verdict: verdict)
+
+        XCTAssertFalse(result.passed)
+        XCTAssertFalse(result.ceilingCleared, "there is no median to clear the ceiling")
+        XCTAssertFalse(result.trialsAgree)
+        XCTAssertNil(result.statistics)
+    }
+
+    func testEvaluateSelfTestFailsOnZeroOrNegativeMedian() {
+        // computeLatencySeconds already rejects <= 0 results before they
+        // reach statistics(_:), but evaluateSelfTest must not treat a
+        // pathological zero/negative median as clearing the ceiling merely
+        // because it is numerically less than it.
+        let zero = Statistics(median: 0, minimum: 0, maximum: 0,
+                              standardDeviation: 0, sampleCount: 7)
+        let negative = Statistics(median: -0.01, minimum: -0.02, maximum: 0,
+                                  standardDeviation: 0.005, sampleCount: 7)
+        let verdict = ReliabilityVerdict.reliable(consensusTrials: 7, validTrials: 7)
+
+        let zeroResult = evaluateSelfTest(zero, verdict: verdict)
+        XCTAssertFalse(zeroResult.passed)
+        XCTAssertFalse(zeroResult.ceilingCleared)
+
+        let negativeResult = evaluateSelfTest(negative, verdict: verdict)
+        XCTAssertFalse(negativeResult.passed)
+        XCTAssertFalse(negativeResult.ceilingCleared)
+    }
+
+    func testEvaluateSelfTestHonoursACustomCeiling() {
+        let stats = statistics([0.070, 0.071, 0.069, 0.070, 0.071, 0.070, 0.069])!
+        let verdict = ReliabilityVerdict.reliable(consensusTrials: 7, validTrials: 7)
+
+        // Default 60 ms ceiling rejects a ~70 ms median...
+        let defaultResult = evaluateSelfTest(stats, verdict: verdict)
+        XCTAssertFalse(defaultResult.ceilingCleared)
+        XCTAssertEqual(defaultResult.ceilingSeconds, 0.060)
+
+        // ...but a wider ceiling passed in explicitly accepts it.
+        let widerResult = evaluateSelfTest(stats, verdict: verdict, ceilingSeconds: 0.100)
+        XCTAssertTrue(widerResult.ceilingCleared)
+        XCTAssertTrue(widerResult.passed)
+        XCTAssertEqual(widerResult.ceilingSeconds, 0.100)
+    }
+
+    func testEvaluateSelfTestCarriesTheVerdictThroughForOperatorFacingText() {
+        // The result must surface the verdict itself, not just a pass/fail
+        // bit, so a caller can print `verdict.description` — already written
+        // for operators — rather than re-deriving its own explanation.
+        let verdict = ReliabilityVerdict.trialsDisagree(
+            consensusTrials: 2, validTrials: 3, requiredConsensus: 3, relativeTolerance: 0.10)
+        let result = evaluateSelfTest(statistics([0.02, 0.021, 0.09]), verdict: verdict)
+        XCTAssertEqual(result.verdict, verdict)
+        XCTAssertTrue(result.verdict.description.contains("Survival is not agreement"))
+    }
 }

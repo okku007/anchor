@@ -302,6 +302,29 @@ public func findBuiltInMicrophone(excludingNameContaining excluded: String = "WF
     return nil
 }
 
+/// Locates the MacBook's built-in speakers: the reference output path for
+/// `evaluateSelfTest`, chosen because its acoustic delay is known to be
+/// small, unlike the Bluetooth path this whole harness exists to measure.
+///
+/// Not unit-testable without hardware, for the same reason
+/// `findBuiltInMicrophone` is not (it depends on live device enumeration via
+/// `DeviceDiscovery.all()`) — an accepted, disclosed gap rather than
+/// something to mock around.
+public func findBuiltInSpeakers() -> AudioDeviceInfo? {
+    for candidate in ["Built-in", "MacBook"] {
+        for device in DeviceDiscovery.all() {
+            guard device.name.lowercased().contains(candidate.lowercased()) else { continue }
+            guard device.name.lowercased().contains("speaker")
+                    || device.name.lowercased().contains("output") else { continue }
+            if device.outputChannels > 0 { return device }
+        }
+    }
+    // Fall back to any built-in device carrying output channels.
+    return DeviceDiscovery.all().first {
+        $0.name.lowercased().contains("macbook") && $0.outputChannels > 0
+    }
+}
+
 /// Validates the microphone snapshot re-taken once its capture IOProc is live,
 /// and returns the snapshot the trial arithmetic must use.
 ///
@@ -650,4 +673,57 @@ public final class LatencySweep {
         }
         return TrialOutcome(latencySeconds: latency, snr: correlation.snr, rejected: false)
     }
+}
+
+/// The verdict of a self-test run against the built-in speakers — a path
+/// whose real delay is known to be small. If the harness cannot recover a
+/// plausible figure here, its Bluetooth number means nothing (Task 10).
+public struct SelfTestResult {
+    public let statistics: Statistics?
+    /// The reliability verdict for the sample behind `statistics`, carried
+    /// through so a caller can explain *why* the trials did or did not
+    /// agree — `verdict.description` is already written for operators.
+    public let verdict: ReliabilityVerdict
+    /// True only when BOTH `ceilingCleared` and `trialsAgree` hold
+    /// (human-partner ruling). The brief's original condition checked only
+    /// the median against the ceiling, which would print PASS on trials that
+    /// do not agree with each other — precisely the data Task 8's
+    /// reliability gate exists to reject.
+    public let passed: Bool
+    public let ceilingSeconds: Double
+    /// True iff `statistics.median` is positive and under `ceilingSeconds`.
+    /// Split out from `passed` so a failure can be attributed to this
+    /// condition, `trialsAgree`, or both — "the median exceeds the ceiling"
+    /// and "the trials do not agree" are different problems with different
+    /// remedies, and conflating them into a bare FAIL would send the
+    /// operator down the wrong path.
+    public let ceilingCleared: Bool
+    /// True iff `verdict` is `.reliable` — the surviving trials agree with
+    /// each other, independent of where their centre landed.
+    public let trialsAgree: Bool
+}
+
+/// The built-in speaker path traverses BlackHole and two device buffers but no
+/// radio link. Anything above 60 ms means the rig is measuring something other
+/// than what it thinks, and its Bluetooth figure cannot be trusted.
+///
+/// `passed` requires both `ceilingCleared` and `trialsAgree` (human-partner
+/// ruling) — see `SelfTestResult.passed`'s doc comment for why a ceiling pass
+/// alone is not enough.
+public func evaluateSelfTest(_ statistics: Statistics?,
+                             verdict: ReliabilityVerdict,
+                             ceilingSeconds: Double = 0.060) -> SelfTestResult {
+    let ceilingCleared = (statistics?.median).map { $0 > 0 && $0 < ceilingSeconds } ?? false
+    let trialsAgree: Bool
+    if case .reliable = verdict {
+        trialsAgree = true
+    } else {
+        trialsAgree = false
+    }
+    return SelfTestResult(statistics: statistics,
+                          verdict: verdict,
+                          passed: ceilingCleared && trialsAgree,
+                          ceilingSeconds: ceilingSeconds,
+                          ceilingCleared: ceilingCleared,
+                          trialsAgree: trialsAgree)
 }
