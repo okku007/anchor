@@ -208,7 +208,24 @@ public func binauralInputScratch(_ state: UnsafeMutablePointer<BinauralState>)
 @inline(__always)
 func updateFilters(_ state: UnsafeMutablePointer<BinauralState>) {
     let s = state.pointee
-    let q = readOrientation(s.handoff)
+
+    // Interpolate between the two most recent sensor samples, at the current time.
+    //
+    // `alpha` clamps to 1, which is the no-extrapolation rule in one line: past the
+    // newest sample the orientation holds rather than continuing to rotate. Stage 1's
+    // margin test found +160 ms of tracking lag undetectable, so there is nothing to
+    // buy by predicting forward — and prediction costs overshoot on every reversal,
+    // which IS audible.
+    //
+    // The `max(..., 1e-6)` guard matters: tPrev == tNext on every keyboard publish
+    // and on the first report after a connect, and dividing by zero there would
+    // poison every sample downstream with NaN.
+    let sample = readOrientationSample(s.handoff)
+    let span = max(sample.tNext - sample.tPrev, 1e-6)
+    let raw = (handoffSeconds(s.handoff) - sample.tPrev) / span
+    let alpha = min(max(raw, 0), 1)
+    let q = slerp(sample.qPrev, sample.qNext, alpha)
+
     let n = vDSP_Length(s.taps)
 
     var source = 0

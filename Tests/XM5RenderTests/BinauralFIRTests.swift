@@ -270,4 +270,121 @@ final class BinauralFIRTests: XCTestCase {
         XCTAssertEqual(violations, 0,
                        "allocation on the audio thread — Stage 0 §2.3's reversal condition is met")
     }
+
+    /// A table whose left-ear HRIR differs per azimuth, so the rendered output
+    /// reveals which direction the renderer actually used.
+    private func makeDirectionalTable() throws -> HRIRTable {
+        var payload: [Float] = []
+        for el in 0..<elCount {
+            for az in 0..<azCount {
+                // Left ear: an impulse scaled by azimuth index. Right ear: silence.
+                payload.append(contentsOf: [Float(az + 1), 0, 0, 0])
+                payload.append(contentsOf: [0, 0, 0, 0])
+                _ = el
+            }
+        }
+        var hash: UInt64 = 0
+        payload.withUnsafeBytes { hash = fnv1a64($0) }
+        let header = HRIRTableHeader(
+            version: HRIRFormat.version, taps: taps, sampleRate: 44100,
+            azCount: azCount, azStepDeg: 90,
+            elCount: elCount, elStepDeg: 90, elStartDeg: -90,
+            subject: "DIRECTIONAL", payloadBytes: UInt64(payload.count * 4),
+            payloadHash: hash)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("directional-\(UUID().uuidString).hrir")
+        try encodeHRIRTable(header: header, payload: payload).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return try HRIRTable(contentsOf: url)
+    }
+
+    /// Renders one block of constant input and returns the LAST left-ear sample.
+    ///
+    /// **The last sample, not the first, and constant input, not an impulse.**
+    /// `renderBinaural` crossfades from the previous filter set to the current one
+    /// across every block: `rampUp[0]` is 0, so sample 0 is weighted entirely to the
+    /// orientation of the PREVIOUS call and reveals nothing about the orientation
+    /// just published. Only the final sample, where `rampUp` reaches 1, is weighted
+    /// entirely to the current one. Constant input keeps the convolution result
+    /// steady across the block, so the ramp is the only thing that varies.
+    private func renderSteadyState(_ state: UnsafeMutablePointer<BinauralState>) -> Float {
+        let frames = 4
+        let input = interleave([1, 1, 1, 1], [0, 0, 0, 0])
+        var output = [Float](repeating: 0, count: frames * 2)
+        input.withUnsafeBufferPointer { inp in
+            output.withUnsafeMutableBufferPointer { out in
+                renderBinaural(state, inp.baseAddress!, out.baseAddress!, frames)
+            }
+        }
+        return output[(frames - 1) * 2]
+    }
+
+    func testOrientationIsInterpolatedBetweenTheTwoPublishedSamples() throws {
+        let table = try makeDirectionalTable()
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+        let state = makeBinauralState(table: table, handoff: handoff,
+                                      sourceAzimuthsDeg: [0, 0], maxFrames: 4)
+        defer { destroyBinauralState(state) }
+
+        // Publish a pair spanning a 180 degree yaw, timestamped so that "now" sits
+        // in the middle of the interval. The rendered direction must therefore be
+        // the halfway orientation, not either endpoint.
+        let now = handoffSeconds(handoff)
+        publishOrientationPair(handoff,
+                               quaternionFromAxisAngle(0, 0, 0), now - 0.02,
+                               quaternionFromAxisAngle(0, 0, .pi), now + 0.02)
+        let interpolated = renderSteadyState(state)
+
+        publishOrientationPair(handoff,
+                               quaternionFromAxisAngle(0, 0, .pi / 2), now,
+                               quaternionFromAxisAngle(0, 0, .pi / 2), now)
+        let halfway = renderSteadyState(state)
+
+        XCTAssertEqual(interpolated, halfway, accuracy: 0.35,
+                       "mid-interval render must match the halfway orientation")
+    }
+
+    func testOrientationClampsAtTheNewestSampleRatherThanExtrapolating() throws {
+        let table = try makeDirectionalTable()
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+        let state = makeBinauralState(table: table, handoff: handoff,
+                                      sourceAzimuthsDeg: [0, 0], maxFrames: 4)
+        defer { destroyBinauralState(state) }
+
+        // An interval that ended well in the past. Extrapolation would keep
+        // rotating; the design forbids it, so the result must equal the endpoint.
+        let now = handoffSeconds(handoff)
+        publishOrientationPair(handoff,
+                               quaternionFromAxisAngle(0, 0, 0), now - 5.0,
+                               quaternionFromAxisAngle(0, 0, .pi / 2), now - 4.0)
+        let clamped = renderSteadyState(state)
+
+        publishOrientationPair(handoff,
+                               quaternionFromAxisAngle(0, 0, .pi / 2), now,
+                               quaternionFromAxisAngle(0, 0, .pi / 2), now)
+        let endpoint = renderSteadyState(state)
+
+        XCTAssertEqual(clamped, endpoint, accuracy: 1e-4,
+                       "past t_next the orientation must hold, never extrapolate")
+    }
+
+    func testZeroLengthIntervalDoesNotProduceNaN() throws {
+        // tPrev == tNext happens on every keyboard publish and on the first sensor
+        // report. A naive division here poisons every sample downstream.
+        let table = try makeDirectionalTable()
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+        let state = makeBinauralState(table: table, handoff: handoff,
+                                      sourceAzimuthsDeg: [0, 0], maxFrames: 4)
+        defer { destroyBinauralState(state) }
+
+        let now = handoffSeconds(handoff)
+        let q = quaternionFromAxisAngle(0, 0, .pi / 3)
+        publishOrientationPair(handoff, q, now, q, now)
+
+        let value = renderSteadyState(state)
+        XCTAssertFalse(value.isNaN, "a zero-length interval must not divide by zero")
+    }
 }
