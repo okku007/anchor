@@ -2,6 +2,7 @@ import CoreAudio
 import Darwin
 import Foundation
 import RTPrimitives
+import XM5Render
 
 /// State reachable from an audio thread.
 ///
@@ -17,6 +18,31 @@ public struct PassthroughState {
     public let procCalls: OpaquePointer
     public let framesIn: OpaquePointer
     public let framesOut: OpaquePointer
+    /// Non-nil turns the output IOProc into a binaural renderer. Nil is plain
+    /// passthrough, which is what every Stage 0 command still wants.
+    ///
+    /// A raw pointer, not a reference: `PassthroughState` is POD and reachable
+    /// from an IOProc, so it must stay free of anything ARC can act on. The
+    /// owner of the `BinauralState` guarantees it outlives the engine.
+    public let render: UnsafeMutablePointer<BinauralState>?
+
+    public init(ring: RingBuffer,
+                channels: Int,
+                procTicksTotal: OpaquePointer,
+                procTicksMax: OpaquePointer,
+                procCalls: OpaquePointer,
+                framesIn: OpaquePointer,
+                framesOut: OpaquePointer,
+                render: UnsafeMutablePointer<BinauralState>? = nil) {
+        self.ring = ring
+        self.channels = channels
+        self.procTicksTotal = procTicksTotal
+        self.procTicksMax = procTicksMax
+        self.procCalls = procCalls
+        self.framesIn = framesIn
+        self.framesOut = framesOut
+        self.render = render
+    }
 }
 
 public enum EngineError: Error, CustomStringConvertible {
@@ -159,7 +185,21 @@ let passthroughOutputProc: AudioDeviceIOProc = {
 
     if channels == state.pointee.channels {
         let frames = Int(list.mBuffers.mDataByteSize) / (channels * MemoryLayout<Float>.size)
-        ringRead(state.pointee.ring, destination, frames)
+        // The `channels == 2` guard is not redundant with the outer check: the
+        // renderer's de-interleave and interleave steps hardcode a stride of 2,
+        // so a device that somehow presents a matching non-stereo layout must
+        // fall back to passthrough rather than write past the end of a buffer.
+        if channels == 2, let render = state.pointee.render {
+            // Drain the ring into the renderer's own scratch, then render into
+            // the hardware buffer. Two steps rather than in-place because the
+            // FIR needs the whole input block before it can produce any output
+            // sample.
+            let scratch = binauralInputScratch(render)
+            ringRead(state.pointee.ring, scratch, frames)
+            renderBinaural(render, scratch, destination, frames)
+        } else {
+            ringRead(state.pointee.ring, destination, frames)
+        }
         rt_atomic_add_relaxed(state.pointee.framesOut, UInt64(frames))
     } else {
         // Never emit garbage into someone's ears on a channel-layout surprise.
@@ -223,7 +263,8 @@ public final class PassthroughEngine {
                 output: AudioDeviceInfo,
                 bufferFrames: UInt32,
                 sampleRate: Double = 44100,
-                ringCapacityFrames: Int = 16384) throws {
+                ringCapacityFrames: Int = 16384,
+                render: UnsafeMutablePointer<BinauralState>? = nil) throws {
         guard input.inputChannels == 2 else {
             throw EngineError.unsupportedChannelCount(input.name, input.inputChannels)
         }
@@ -267,7 +308,8 @@ public final class PassthroughEngine {
             procTicksMax: rt_atomic_alloc(0),
             procCalls: rt_atomic_alloc(0),
             framesIn: rt_atomic_alloc(0),
-            framesOut: rt_atomic_alloc(0)
+            framesOut: rt_atomic_alloc(0),
+            render: render
         )
         statePointer = UnsafeMutablePointer<PassthroughState>.allocate(capacity: 1)
         statePointer.initialize(to: state)
