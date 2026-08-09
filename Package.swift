@@ -10,16 +10,24 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
-            name: "XM5Latency",
+            name: "XM5Render",
             dependencies: ["RTPrimitives"]
+        ),
+        .target(
+            name: "XM5Latency",
+            dependencies: ["RTPrimitives", "XM5Render"]
         ),
         .executableTarget(
             name: "xm5-latency",
-            dependencies: ["XM5Latency"]
+            dependencies: ["XM5Latency", "XM5Render", "RTPrimitives"]
         ),
         .testTarget(
             name: "XM5LatencyTests",
             dependencies: ["XM5Latency", "RTPrimitives"]
+        ),
+        .testTarget(
+            name: "XM5RenderTests",
+            dependencies: ["XM5Render", "RTPrimitives"]
         ),
     ]
 )
