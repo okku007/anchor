@@ -24,7 +24,7 @@ let package = Package(
         ),
         .testTarget(
             name: "XM5LatencyTests",
-            dependencies: ["XM5Latency", "RTPrimitives"]
+            dependencies: ["XM5Latency", "XM5Render", "RTPrimitives"]
         ),
         .testTarget(
             name: "XM5RenderTests",
