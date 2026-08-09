@@ -11,7 +11,8 @@ let package = Package(
         ),
         .target(
             name: "XM5Render",
-            dependencies: ["RTPrimitives"]
+            dependencies: ["RTPrimitives"],
+            resources: [.copy("Resources")]
         ),
         .target(
             name: "XM5Latency",

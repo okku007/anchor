@@ -5,6 +5,14 @@
 # tracked.
 docs/
 BUILD_SPEC.md
+debugging-screenshots/
+
+# SADIE II source measurements. The converter's INPUT, ~145 MB per subject, and
+# not ours to redistribute. Only the converted table under
+# Sources/XM5Render/Resources/ is committed; tools/hrir-convert.py records the
+# source filename and SHA-256 so the blob stays reproducible.
+*.sofa
+D1_HRIR_SOFA/
 
 # Swift Package Manager
 .build/

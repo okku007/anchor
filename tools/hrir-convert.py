@@ -5,17 +5,29 @@ Dev-time only. Never ships, never runs at runtime. Everything expensive or
 fiddly happens here so the audio thread does integer indexing, four scaled
 vector adds and eight dot products.
 
-Source data (fill in from the file the owner supplied):
-    file:   <FILENAME>.sofa
-    url:    <URL>
-    sha256: <DIGEST>
+Source data:
+    file:    D1_48K_24bit_256tap_FIR_SOFA.sofa
+    subject: SADIE II D1 — Neumann KU100 dummy head, 8802 measured directions
+    url:     https://www.york.ac.uk/sadie-project/database.html
+             (subject D1 -> "HRIR (SOFA)", 48 kHz / 24 bit / 256 tap variant)
+    sha256:  9af7cb19531e52fb7ae8ec92621e6ab62b1d5fe584b3742be36699a0ddb0ccd4
+    paper:   https://doi.org/10.3390/app8112029
+
+The file's own metadata states SOFAConventions=SimpleFreeFieldHRIR,
+RoomType=free field, Data.SamplingRate=48000, Data.IR=(8802, 2, 256), and
+Data.Delay identically zero — so the interaural delay is carried inside the
+impulse responses themselves, which is what `peak_delays` below relies on.
+
+Licensing is recorded in THIRD-PARTY-NOTICES.md at the repository root: the
+SOFA file declares Apache License 2.0, not the Creative Commons licence the
+design spec assumed.
 
 Usage:
     tools/.venv/bin/python tools/hrir-convert.py \
-        --input <FILENAME>.sofa \
-        --sha256 <DIGEST> \
-        --subject SADIE-II-D2 \
-        --output Sources/XM5Render/Resources/sadie-D2-44100.hrir
+        --input ~/Downloads/D1_HRIR_SOFA/D1_48K_24bit_256tap_FIR_SOFA.sofa \
+        --sha256 9af7cb19531e52fb7ae8ec92621e6ab62b1d5fe584b3742be36699a0ddb0ccd4 \
+        --subject SADIE-II-D1 \
+        --output Sources/XM5Render/Resources/sadie-D1-44100.hrir
 """
 
 import argparse
@@ -25,7 +37,7 @@ import sys
 
 import h5py
 import numpy as np
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfiltfilt
 from scipy.spatial import cKDTree
 
 MAGIC = b"XM5HRIR\0"
@@ -44,6 +56,7 @@ EL_COUNT = 37
 NEIGHBOURS = 3
 MAX_NEIGHBOUR_GAP_DEG = 15.0
 ITD_RANGE_S = (0.0004, 0.0009)
+ITD_LOWPASS_HZ = 1500.0
 PEAK_RANGE = (0.01, 4.0)
 
 
@@ -114,6 +127,45 @@ def peak_delays(irs: np.ndarray) -> np.ndarray:
                 if abs(denominator) > 1e-20:
                     delays[m, r] = k + 0.5 * (a - c) / denominator
     return delays
+
+
+def interaural_delays(irs: np.ndarray) -> np.ndarray:
+    """Interaural time difference per direction, in samples, right minus left.
+
+    Measured by cross-correlating the two ears after a low-pass, NOT by
+    differencing the two `peak_delays`. Those two disagree, and the difference
+    is not academic — measured on SADIE II D1 the peak method reports a maximum
+    |ITD| of 1042 us where this reports 792 us.
+
+    The peak method fails at fully lateral directions, and only there. With the
+    source at azimuth ~90 degrees the far ear is head-shadowed: its high
+    frequencies are gone, its remaining energy is smeared, and the peak of |h|
+    lands roughly 40 samples after the wavefront actually arrives. At azimuth 98
+    the far ear's peak sits at sample 140 while its onset is sample 63 — earlier
+    than the near ear's 65, because low frequencies diffract around the head. The
+    peak method therefore measures shadow smear, not arrival time, and inflates
+    |ITD| by ~250 us at the 16 directions where the shadow is deepest.
+
+    ITD is a low-frequency cue, so low-passing first removes exactly the
+    shadowed high-frequency content that misleads the peak. The result is
+    symmetric to the sample (-792 to +792 us), which a head-shaped object should
+    be and the peak method's -875 to +1042 was not.
+
+    `peak_delays` remains correct for what `regrid` uses it for: aligning each
+    IR against itself before interpolation. Measured across the native grid, a
+    direction's peak delay differs from its three nearest neighbours' median by
+    a maximum of 13 samples and a median of 0, so neighbours align against the
+    same feature and the blend does not comb-filter.
+    """
+    sos = butter(4, ITD_LOWPASS_HZ / (SOURCE_RATE / 2), btype="low", output="sos")
+    length = irs.shape[-1]
+    out = np.zeros(irs.shape[0])
+    for m in range(irs.shape[0]):
+        left = sosfiltfilt(sos, irs[m, 0])
+        right = sosfiltfilt(sos, irs[m, 1])
+        correlation = np.correlate(right, left, mode="full")
+        out[m] = np.argmax(np.abs(correlation)) - (length - 1)
+    return out
 
 
 def fractional_shift(signal: np.ndarray, shift: float) -> np.ndarray:
@@ -201,9 +253,10 @@ def main() -> None:
         fail("at least one HRIR is entirely zero")
 
     delays = peak_delays(irs)
-    itd = (delays[:, 1] - delays[:, 0]) / SOURCE_RATE
+    itd = interaural_delays(irs) / SOURCE_RATE
     max_itd = float(np.max(np.abs(itd)))
-    print(f"ITD range: {np.min(itd) * 1e6:+.1f} to {np.max(itd) * 1e6:+.1f} us")
+    print(f"ITD range: {np.min(itd) * 1e6:+.1f} to {np.max(itd) * 1e6:+.1f} us "
+          f"(low-passed cross-correlation, see interaural_delays)")
     # An ITD near zero means the delay extraction is broken, which would
     # silently destroy the cue the 2 degree grid exists to protect while still
     # producing a table that loads and plays.

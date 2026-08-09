@@ -106,3 +106,18 @@ public final class HRIRTable {
         payload.deallocate()
     }
 }
+
+/// URL of the bundled default table, or nil if the resource is missing.
+///
+/// The subject is discovered rather than hardcoded so that swapping the shipped
+/// subject is a converter re-run plus a file replacement, with no Swift change.
+public func hrirResourceURL() -> URL? {
+    guard let directory = Bundle.module.url(forResource: "Resources", withExtension: nil),
+          let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+    else { return nil }
+    return names
+        .filter { $0.hasSuffix(".hrir") }
+        .sorted()
+        .first
+        .map { directory.appendingPathComponent($0) }
+}
