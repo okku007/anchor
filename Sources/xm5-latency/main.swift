@@ -586,6 +586,8 @@ case "selftest":
     _ = runSelfTest(arguments)
 case "report":
     runReport(arguments)
+case "render":
+    runRender(arguments)
 case let other:
     if let other { print("unknown command: \(other)") }
     print("""
@@ -598,6 +600,9 @@ case let other:
       soak [--seconds N]                       dropouts, clock drift, IOProc load
       selftest [--trials N]                    validate the rig against built-in speakers
       report [--trials N] [--soak-seconds N]   full run; writes docs/latency.md
+      render [--buffer N] [--az-left D] [--az-right D]
+             [--probe-delay-ms N] [--hrir PATH] [--bypass] [--no-trap]
+                                               binaural render, keyboard-driven
     """)
     exit(other == nil ? 1 : 2)
 }
