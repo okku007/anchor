@@ -19,6 +19,14 @@ import RTPrimitives
 /// If that assumption ever breaks (a faster sensor, a much smaller buffer),
 /// replace this with a seqlock over two 64-bit cells. `readOrientation`'s
 /// signature does not change, so nothing downstream is affected.
+///
+/// `@unchecked Sendable` because the compiler cannot see that raw pointers
+/// are safe here — they are, by construction: both the slots and index are
+/// fixed for the handoff's lifetime and accessed only through the atomic
+/// index, so the producer thread (writing to `publishOrientation`) and the
+/// consumer thread (reading from `readOrientation`) never race on the same
+/// element. Calling `publishOrientation` from more than one thread is a
+/// data race; this type provides no protection against it.
 public struct OrientationHandoff: @unchecked Sendable {
     public let slots: UnsafeMutablePointer<Float>   // 3 slots x 4 components
     public let index: OpaquePointer                 // rt_atomic_u64
