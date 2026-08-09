@@ -105,4 +105,63 @@ final class QuaternionTests: XCTestCase {
         XCTAssertEqual(wrap360(0), 0, accuracy: 1e-4)
         XCTAssertEqual(wrap360(-720), 0, accuracy: 1e-4)
     }
+
+    private func yaw(_ degrees: Float) -> Quaternion {
+        quaternionFromAxisAngle(0, 0, degrees * .pi / 180)
+    }
+
+    /// Recovers the yaw angle a quaternion represents, in degrees, by rotating a
+    /// forward vector through it. Comparing angles rather than components avoids
+    /// the double-cover trap: q and -q are the same rotation.
+    private func yawAngleDegrees(_ q: Quaternion) -> Float {
+        let d = rotateIntoHead(conjugate(q), Vector3(x: 1, y: 0, z: 0))
+        return wrap360(atan2(d.y, d.x) * 180 / .pi)
+    }
+
+    func testSlerpAtZeroAndOneReturnsTheEndpoints() {
+        let a = yaw(10)
+        let b = yaw(80)
+        XCTAssertEqual(yawAngleDegrees(slerp(a, b, 0)), 10, accuracy: 1e-3)
+        XCTAssertEqual(yawAngleDegrees(slerp(a, b, 1)), 80, accuracy: 1e-3)
+    }
+
+    func testSlerpMidpointIsHalfway() {
+        let midpoint = slerp(yaw(0), yaw(90), 0.5)
+        XCTAssertEqual(yawAngleDegrees(midpoint), 45, accuracy: 1e-3)
+    }
+
+    func testSlerpBetweenIdenticalQuaternionsIsStable() {
+        // sin(theta) is the denominator, and at rest the two samples are equal
+        // every buffer — so this is the common case, not an edge case.
+        let q = normalized(Quaternion(w: 0.3, x: -0.5, y: 0.7, z: 0.2))
+        let result = slerp(q, q, 0.5)
+        XCTAssertFalse(result.w.isNaN)
+        XCTAssertEqual(result.w, q.w, accuracy: 1e-5)
+        XCTAssertEqual(result.x, q.x, accuracy: 1e-5)
+        XCTAssertEqual(result.y, q.y, accuracy: 1e-5)
+        XCTAssertEqual(result.z, q.z, accuracy: 1e-5)
+    }
+
+    /// THE test this function exists for. A quaternion and its negation are the
+    /// same rotation, so an interpolator that ignores the sign takes the long way
+    /// round — 350 degrees instead of 10 — on some turns and not others.
+    func testSlerpTakesTheShortPathWhenTheSignsDisagree() {
+        let a = yaw(10)
+        let b = yaw(20)
+        let negatedB = Quaternion(w: -b.w, x: -b.x, y: -b.y, z: -b.z)
+
+        let viaNegated = slerp(a, negatedB, 0.5)
+        XCTAssertEqual(yawAngleDegrees(viaNegated), 15, accuracy: 1e-2,
+                       "slerp must negate one endpoint when their dot product is negative")
+    }
+
+    func testSlerpResultStaysUnitLength() {
+        let a = normalized(Quaternion(w: 0.2, x: 0.5, y: -0.3, z: 0.8))
+        let b = normalized(Quaternion(w: -0.4, x: 0.1, y: 0.6, z: 0.3))
+        for step in 0...10 {
+            let q = slerp(a, b, Float(step) / 10)
+            let length = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+            XCTAssertEqual(length, 1, accuracy: 1e-5, "t = \(Float(step) / 10)")
+        }
+    }
 }

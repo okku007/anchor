@@ -107,3 +107,46 @@ public func wrap360(_ degrees: Float) -> Float {
     let remainder = fmod(degrees, 360)
     return remainder < 0 ? remainder + 360 : remainder
 }
+
+/// Spherical linear interpolation between two orientations.
+///
+/// **The sign check is not optional.** A quaternion and its negation represent the
+/// same rotation, so when `dot(a, b) < 0` the direct interpolation path is the long
+/// way around the sphere — 350° instead of 10°. The sensor produces both
+/// representations freely, so without this the soundfield occasionally sweeps the
+/// wrong way for one sample interval.
+///
+/// Near-parallel inputs fall back to normalised linear interpolation: `sin(theta)`
+/// is the denominator and goes to zero as the samples converge, which they do every
+/// buffer whenever the head is still.
+///
+/// Real-time safe: scalars and libm only.
+@inline(__always)
+public func slerp(_ a: Quaternion, _ b: Quaternion, _ t: Float) -> Quaternion {
+    var cosine = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+    var end = b
+    if cosine < 0 {
+        cosine = -cosine
+        end = Quaternion(w: -b.w, x: -b.x, y: -b.y, z: -b.z)
+    }
+
+    if cosine > 0.9995 {
+        return normalized(Quaternion(
+            w: a.w + (end.w - a.w) * t,
+            x: a.x + (end.x - a.x) * t,
+            y: a.y + (end.y - a.y) * t,
+            z: a.z + (end.z - a.z) * t
+        ))
+    }
+
+    let theta = acos(cosine)
+    let sinTheta = sin(theta)
+    let weightA = sin((1 - t) * theta) / sinTheta
+    let weightB = sin(t * theta) / sinTheta
+    return Quaternion(
+        w: a.w * weightA + end.w * weightB,
+        x: a.x * weightA + end.x * weightB,
+        y: a.y * weightA + end.y * weightB,
+        z: a.z * weightA + end.z * weightB
+    )
+}
