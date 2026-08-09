@@ -45,6 +45,13 @@ final class OrientationHandoffTests: XCTestCase {
     /// A torn read produces a quaternion assembled from two different writes,
     /// which is a value that was never published. Asserting membership in the
     /// published set therefore detects tearing without having to catch it live.
+    ///
+    /// This test guards memory-visibility: that the release-acquire pairing on the
+    /// index makes all four slot writes visible as an atomic unit to the reader.
+    /// It does NOT guard slot count; `testIndexCyclesThroughThreeSlots` is the
+    /// deterministic test for that. The split exists because a throttle light enough
+    /// to reliably catch a slot-count regression reintroduces false positives from
+    /// OS scheduling jitter — a regime the three-slot design never claims to handle.
     func testConcurrentReaderNeverSeesATornQuaternion() {
         let handoff = makeOrientationHandoff()
         defer { destroyOrientationHandoff(handoff) }
@@ -59,32 +66,34 @@ final class OrientationHandoffTests: XCTestCase {
             published.contains { $0.w == q.w && $0.x == q.x && $0.y == q.y && $0.z == q.z }
         }
 
+        let deadline = Date(timeIntervalSinceNow: 1.0)
         let writesDone = expectation(description: "writer finished")
         let readsDone = expectation(description: "reader finished")
-        let iterations = 5000
 
         DispatchQueue.global().async {
-            // The three-slot design is only correct when slot reuse is substantially
-            // slower than the time a reader holds a slot. Production runs at 25 Hz (40 ms
-            // per write), giving roughly a 10× margin over the ~11.6 ms buffer period.
-            // To respect this rate assumption and avoid testing a regime the design never
-            // claims to handle, we throttle the writer with a 2 ms delay between publishes.
-            for i in 0..<iterations {
+            // Writer: publish on a light throttle until deadline. The 25 Hz design rate
+            // is 40 ms per write. A 2 ms throttle respects that envelope while creating
+            // genuine concurrency with the reader.
+            var i = 0
+            while Date() < deadline {
                 publishOrientation(handoff, published[i % published.count])
-                usleep(2000)  // 2 ms delay between writes
+                i += 1
+                usleep(2000)  // 2 ms: much faster than 40 ms design rate
             }
             writesDone.fulfill()
         }
 
         DispatchQueue.global().async {
+            // Reader: spin reading until deadline, creating genuine concurrent window
+            // with the writer.
             var torn = 0
-            for _ in 0..<iterations {
+            while Date() < deadline {
                 if !isMember(readOrientation(handoff)) { torn += 1 }
             }
             XCTAssertEqual(torn, 0, "observed \(torn) quaternions that were never published")
             readsDone.fulfill()
         }
 
-        wait(for: [writesDone, readsDone], timeout: 60)
+        wait(for: [writesDone, readsDone], timeout: 5)
     }
 }
