@@ -166,7 +166,21 @@ final class OrientationHandoffTests: XCTestCase {
             var torn = 0
             for _ in 0..<iterations {
                 let sample = readOrientationSample(handoff)
-                if sample.qPrev.w != sample.qNext.w || sample.tPrev != sample.tNext {
+                // Reconstruct f from qPrev.z (the unscaled component).
+                let f = sample.qPrev.z
+                // Every float is predictable from f; check that all ten match.
+                // Skip the validation if f is uninitialized (0), catching only
+                // actual published reads.
+                if f > 0 && (
+                    sample.qPrev.w != f * 1000 ||
+                    sample.qPrev.x != f * 100 ||
+                    sample.qPrev.y != f * 10 ||
+                    sample.qNext.w != f * 1000 ||
+                    sample.qNext.x != f * 100 ||
+                    sample.qNext.y != f * 10 ||
+                    sample.qNext.z != f ||
+                    sample.tPrev != f ||
+                    sample.tNext != f) {
                     torn += 1
                 }
             }
