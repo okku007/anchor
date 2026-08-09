@@ -1,0 +1,17 @@
+# Internal working material. This repo goes public; nothing here ships.
+# docs/ holds design specs, implementation plans, the protocol writeup, and
+# latency measurements — source material for a future blog post, not for the
+# repo's history. README/CONTRIBUTING/LICENSE live at the repo root and ARE
+# tracked.
+docs/
+BUILD_SPEC.md
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# JetBrains
+.idea/
+
+# macOS
+.DS_Store
