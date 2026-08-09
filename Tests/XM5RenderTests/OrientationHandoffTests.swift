@@ -96,4 +96,84 @@ final class OrientationHandoffTests: XCTestCase {
 
         wait(for: [writesDone, readsDone], timeout: 5)
     }
+
+    func testPairPublishRoundTrips() {
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+
+        let previous = Quaternion(w: 0.5, x: -0.5, y: 0.5, z: -0.5)
+        let next = Quaternion(w: 0.1, x: 0.2, y: 0.3, z: 0.4)
+        publishOrientationPair(handoff, previous, 1.25, next, 1.75)
+
+        let sample = readOrientationSample(handoff)
+        XCTAssertEqual(sample.qPrev.w, previous.w)
+        XCTAssertEqual(sample.qPrev.z, previous.z)
+        XCTAssertEqual(sample.qNext.w, next.w)
+        XCTAssertEqual(sample.qNext.z, next.z)
+        XCTAssertEqual(sample.tPrev, 1.25)
+        XCTAssertEqual(sample.tNext, 1.75)
+    }
+
+    func testSingleQuaternionPublishFillsBothEndpoints() {
+        // The keyboard path still calls publishOrientation. Interpolating between
+        // a sample and itself must degenerate to a constant, not to garbage.
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+
+        let q = Quaternion(w: 0.5, x: -0.5, y: 0.5, z: -0.5)
+        publishOrientation(handoff, q)
+
+        let sample = readOrientationSample(handoff)
+        XCTAssertEqual(sample.qPrev.w, q.w)
+        XCTAssertEqual(sample.qNext.w, q.w)
+        XCTAssertEqual(sample.qPrev.z, q.z)
+        XCTAssertEqual(sample.qNext.z, q.z)
+    }
+
+    func testTimebaseStartsNearZeroAndAdvances() {
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+
+        let first = handoffSeconds(handoff)
+        XCTAssertLessThan(first, 1.0, "the origin is captured at construction")
+        usleep(20_000)
+        let second = handoffSeconds(handoff)
+        XCTAssertGreaterThan(second, first)
+        XCTAssertLessThan(second - first, 1.0)
+    }
+
+    /// The widened payload is 10 floats, so a torn read can now mix halves of two
+    /// different publishes. The writer always publishes a pair whose endpoints are
+    /// equal, so any read where they differ is a tear.
+    func testConcurrentReaderNeverSeesAHalfWrittenPair() {
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+
+        let writesDone = expectation(description: "writer finished")
+        let readsDone = expectation(description: "reader finished")
+        let iterations = 200_000
+
+        DispatchQueue.global().async {
+            for i in 0..<iterations {
+                let f = Float(i % 8 + 1)
+                let q = Quaternion(w: f * 1000, x: f * 100, y: f * 10, z: f)
+                publishOrientationPair(handoff, q, f, q, f)
+            }
+            writesDone.fulfill()
+        }
+
+        DispatchQueue.global().async {
+            var torn = 0
+            for _ in 0..<iterations {
+                let sample = readOrientationSample(handoff)
+                if sample.qPrev.w != sample.qNext.w || sample.tPrev != sample.tNext {
+                    torn += 1
+                }
+            }
+            XCTAssertEqual(torn, 0, "observed \(torn) half-written pairs")
+            readsDone.fulfill()
+        }
+
+        wait(for: [writesDone, readsDone], timeout: 60)
+    }
 }
