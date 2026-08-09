@@ -10,6 +10,11 @@ BUILD_SPEC.md
 .build/
 .swiftpm/
 
+# Dev-time virtualenv for tools/hrir-convert.py. The converter and its pinned
+# requirements are tracked; the installed packages are not.
+tools/.venv/
+__pycache__/
+
 # JetBrains
 .idea/
 
