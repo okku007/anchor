@@ -4,7 +4,10 @@ import XM5Render
 /// BUILD_SPEC §2.6: re-arm when reports are older than this.
 public let trackingStallSeconds = 1.5
 
-public enum TrackingState: Equatable {
+/// `Sendable` because `SessionSnapshot` carries one across a concurrency boundary.
+/// Four cases and no payload, so the conformance costs nothing; public types do not
+/// get it inferred, which is the only reason it is spelled out.
+public enum TrackingState: Equatable, Sendable {
     case searching
     case tracking
     case stalled

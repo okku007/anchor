@@ -1,9 +1,9 @@
-import CoreAudio
 import Darwin
 import Foundation
 import RTPrimitives
 import XM5Latency
 import XM5Render
+import XM5Session
 import XM5Tracking
 
 /// Terminal raw mode, saved and restored.
@@ -43,6 +43,11 @@ func restoreTerminal() {
 ///
 /// The probe delays ORIENTATION ONLY, never audio. That is what makes the A/B
 /// isolate tracking lag from everything else in the chain.
+///
+/// Stays in the CLI rather than moving into `RenderSession`: it is a keyboard, and
+/// the session's business is the sensor. It writes into the session's handoff, which
+/// is safe only because `setSource(.keyboard)` has taken the sensor off it first —
+/// the handoff has exactly one writer.
 private final class KeyboardTracker {
     private let handoff: OrientationHandoff
     private let probeTicks: Int
@@ -87,85 +92,25 @@ private final class KeyboardTracker {
     }
 }
 
-/// Collects samples for the §3.3 calibration sweep.
+/// Prints one session message where it belongs relative to the status line.
 ///
-/// Eight seconds is BUILD_SPEC §3.3's window. Only the render loop touches the
-/// samples, but the deadline and the array live together so the loop has one thing
-/// to hold and one thing to clear.
-private final class CalibrationRun {
-    private var samples: [Quaternion] = []
-    let deadline: Date
-
-    init(seconds: Double) {
-        deadline = Date().addingTimeInterval(seconds)
-    }
-
-    func add(_ q: Quaternion) {
-        samples.append(q)
-    }
-
-    func collected() -> [Quaternion] {
-        samples
+/// `.newLine` leaves the status line standing and prints under it; the status line is
+/// drawn with a leading `\r` and no terminator, so `.replacingCurrentLine` erases it
+/// first rather than printing over the top of it.
+private func printMessage(_ message: SessionMessage) {
+    switch message.placement {
+    case .newLine:
+        print("\n\(message.text)")
+    case .replacingCurrentLine:
+        print("\r\u{1B}[K\(message.text)")
     }
 }
 
-/// Messages from the tracker's thread, drained by the render loop.
+/// The terminal front-end over `RenderSession`.
 ///
-/// Announcements arrive on the tracker's own thread. Printing there would interleave
-/// with the status line mid-escape-sequence, so they are queued and printed from the
-/// one thread that owns the terminal.
-private final class MessageQueue: @unchecked Sendable {
-    private let lock = NSLock()
-    private var messages: [String] = []
-
-    func append(_ message: String) {
-        lock.withLock { messages.append(message) }
-    }
-
-    func drain() -> [String] {
-        lock.withLock {
-            let drained = messages
-            messages.removeAll(keepingCapacity: true)
-            return drained
-        }
-    }
-}
-
-/// The latest output-device change seen on the HAL's watch queue, consumed by
-/// the render loop.
-///
-/// Only the newest one is kept: a reconnect emits several device-list events in
-/// a row, and the loop's job is to act on where things ended up, not to replay
-/// the sequence.
-private final class DeviceChangeBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending: OutputDeviceChange?
-
-    func set(_ change: OutputDeviceChange) { lock.withLock { pending = change } }
-
-    func take() -> OutputDeviceChange? {
-        lock.withLock {
-            let was = pending
-            pending = nil
-            return was
-        }
-    }
-}
-
-/// Roll about the forward axis, in degrees.
-///
-/// On the status line deliberately: BUILD_SPEC §3.3's failure mode is spurious roll
-/// during yaw turns, so bad or stale calibration becomes something you can watch
-/// climb rather than something you vaguely feel as a tilted image.
-///
-/// Negated, like the yaw and pitch beside it, so the numbers describe the head's own
-/// motion rather than the counter-rotating world. Stage 1 printed head angles and an
-/// unannounced sign flip between stages would make two runs impossible to compare.
-private func rollDegrees(_ q: Quaternion) -> Float {
-    let up = rotateIntoHead(conjugate(q), Vector3(x: 0, y: 0, z: 1))
-    return -atan2(up.y, up.z) * 180 / .pi
-}
-
+/// Everything here is terminal: raw mode, key parsing, the status line, and a sleep
+/// that sets the tick rate. The engine, the tracker, calibration and the recovery
+/// paths live in the session, so the app can have all of them without a tty.
 func runRender(_ arguments: [String]) {
     let bufferFrames = UInt32(intOption(arguments, "--buffer", default: 256))
     let probeMilliseconds = intOption(arguments, "--probe-delay-ms", default: 150)
@@ -173,119 +118,50 @@ func runRender(_ arguments: [String]) {
     var rightAzimuth = Float(intOption(arguments, "--az-right", default: 30))
     let sampleRate = 44100.0
 
-    // Table first: a missing resource should fail before any device is touched.
+    // nil means "use the bundled table"; the session resolves it and fails before any
+    // device is touched if there is none.
     let tableURL: URL?
     if let index = arguments.firstIndex(of: "--hrir"), index + 1 < arguments.count {
         tableURL = URL(fileURLWithPath: arguments[index + 1])
     } else {
-        tableURL = hrirResourceURL()
+        tableURL = nil
     }
-    guard let tableURL else {
-        print("""
-        No HRIR table found. The bundled resource is missing from this build.
-        Generate it with tools/hrir-convert.py, or point at one with --hrir <path>.
-        """)
-        exit(9)
-    }
-    let table: HRIRTable
+
+    let session: RenderSession
     do {
-        table = try HRIRTable(contentsOf: tableURL)
+        session = try RenderSession(
+            bufferFrames: bufferFrames,
+            sampleRate: sampleRate,
+            tableURL: tableURL,
+            sourceAzimuthsDeg: [leftAzimuth, rightAzimuth],
+            installsSafetyTrap: !arguments.contains("--no-trap"),
+            loadsSavedCalibration: !arguments.contains("--no-calibration"))
+    } catch let error as SessionStartupError {
+        print(error.message)
+        exit(error.exitCode)
     } catch {
         print("\(error)")
-        exit(9)
-    }
-    guard table.header.sampleRate == sampleRate else {
-        print("""
-        HRIR table is for \(table.header.sampleRate) Hz but this run needs \(sampleRate) Hz.
-        No resampler exists at runtime by design — regenerate the table instead.
-        """)
-        exit(10)
+        exit(5)
     }
 
-    guard let blackHoleIn = DeviceDiscovery.find(nameContains: "BlackHole",
-                                                 scope: kAudioObjectPropertyScopeInput),
-          let output = DeviceDiscovery.find(nameContains: "WF-1000XM5",
-                                            scope: kAudioObjectPropertyScopeOutput) else {
-        print("Required devices missing. Run `xm5-latency devices` to check.")
-        exit(3)
-    }
-    let hfpStatus = checkHFP(output)
-    if hfpStatus != .ok {
-        print(EngineError.hfpDetected(output.name, hfpStatus))
-        exit(7)
-    }
+    // The saved-calibration note, or the reason a saved file was rejected. Printed
+    // before the terminal changes mode, which is where it has always appeared.
+    for message in session.drainMessages() { print(message.text) }
 
-    let handoff = makeOrientationHandoff()
-    let renderState = makeBinauralState(table: table, handoff: handoff,
-                                        sourceAzimuthsDeg: [leftAzimuth, rightAzimuth],
-                                        maxFrames: Int(bufferFrames))
-    if arguments.contains("--bypass") { setBypass(renderState, true) }
-    var bypassOn = arguments.contains("--bypass")
+    if arguments.contains("--bypass") { session.setBypass(true) }
+    var keyboardSource = arguments.contains("--keyboard")
+    if keyboardSource { session.setSource(.keyboard) }
     var monoMode = false
 
-    // Calibration is loaded before any device work so a rejected file is reported
-    // while the terminal is still in a normal state.
-    var correction = Quaternion.identity
-    var calibrationLabel = "none"
-    let calibrationURL = defaultCalibrationURL()
-    if !arguments.contains("--no-calibration") {
-        do {
-            let saved = try loadCalibration(from: calibrationURL)
-            correction = yawCorrection(forAxis: saved.axis)
-            calibrationLabel = saved.savedAt
-            print("""
-            Using saved calibration from \(saved.savedAt). \
-            If the buds sit differently today, press c to recalibrate.
-            """)
-        } catch CalibrationStoreError.unreadable {
-            // No saved calibration yet is the normal first run, not an error.
-        } catch {
-            print("\(error)")
-        }
-    }
-
-    let engine: PassthroughEngine
     do {
-        engine = try PassthroughEngine(input: blackHoleIn, output: output,
-                                       bufferFrames: bufferFrames,
-                                       sampleRate: sampleRate,
-                                       render: renderState)
+        try session.start()
+    } catch let error as SessionStartupError {
+        print(error.message)
+        exit(error.exitCode)
     } catch {
         print("\(error)")
-        destroyBinauralState(renderState)
-        destroyOrientationHandoff(handoff)
         exit(5)
     }
-
-    if !arguments.contains("--no-trap") { engine.installSafetyTrap() }
-    do {
-        try engine.start()
-    } catch {
-        print("\(error)")
-        destroyBinauralState(renderState)
-        destroyOrientationHandoff(handoff)
-        exit(5)
-    }
-
-    // The sensor is the default source when present. `k` switches. Only one source
-    // publishes at a time, because the handoff is single-writer.
-    var keyboardSource = arguments.contains("--keyboard")
-    let tracker = HIDHeadTracker(handoff: handoff)
-    tracker.correction = correction
-    tracker.publishesOrientation = !keyboardSource
-
-    let messages = MessageQueue()
-    tracker.onAction = { action in
-        guard case .announce(let message) = action else { return }
-        messages.append(message)
-    }
-    tracker.start()
-
-    // BUILD_SPEC §5.5 item 4: the buds vanishing from CoreAudio is a separate
-    // failure from the sensor vanishing, and a real disconnect causes both.
-    let deviceChange = DeviceChangeBox()
-    engine.onOutputDeviceChanged = { change in deviceChange.set(change) }
-    engine.watchForDeviceLoss()
 
     atexit { restoreTerminal() }
     signal(SIGINT) { _ in restoreTerminal(); _exit(130) }
@@ -293,7 +169,7 @@ func runRender(_ arguments: [String]) {
     enterRawMode()
 
     print("""
-    Rendering \(blackHoleIn.name) -> \(output.name) through \(table.header.subject).
+    Rendering \(session.inputName) -> \(session.outputName) through \(session.hrirSubject).
     Set the system output to BlackHole 2ch and play something.
 
       left/right arrows  yaw          up/down arrows  pitch
@@ -309,32 +185,18 @@ func runRender(_ arguments: [String]) {
 
     """)
 
-    let keyboard = KeyboardTracker(handoff: handoff, probeDelayMilliseconds: probeMilliseconds)
-    var calibrationRun: CalibrationRun?
-    // Matching is asynchronous; the announcer's couple of seconds of grace is long
-    // enough that a present tracker has always arrived, and short enough to be an
-    // answer rather than a silence the user has to interpret.
-    var absence = SensorAbsenceAnnouncer()
-    let startedAt = Date()
+    let keyboard = KeyboardTracker(handoff: session.orientationHandoff,
+                                   probeDelayMilliseconds: probeMilliseconds)
     var running = true
-    // The user's own A/B choice, remembered across a disconnect so recovery
-    // restores what they were listening to rather than silently landing them in
-    // passthrough.
-    var bypassBeforeLoss = bypassOn
-    var nextReacquire = Date.distantPast
-    var lastReacquireError: String?
-    // Non-nil while a `b` link cycle is in flight. The verdict is read on this thread
-    // once the deadline passes, so no tracker or engine state is read off-thread.
-    var reconnectDeadline: Date?
-    var sensorBeforeReconnect = false
+    // Seeded so the quit path below has something to read even in the impossible case
+    // of a run that never completes a tick.
+    var snapshot = SessionSnapshot()
 
     func applySources() {
         if monoMode {
-            setSourceAzimuth(renderState, 0, 0, 0)
-            setSourceAzimuth(renderState, 1, 0, 0)
+            session.setSourceAzimuths(left: 0, right: 0)
         } else {
-            setSourceAzimuth(renderState, 0, leftAzimuth, 0)
-            setSourceAzimuth(renderState, 1, rightAzimuth, 0)
+            session.setSourceAzimuths(left: leftAzimuth, right: rightAzimuth)
         }
     }
     applySources()
@@ -363,7 +225,7 @@ func runRender(_ arguments: [String]) {
             case UInt8(ascii: "7"): keyboard.yawDeg = 90
             case UInt8(ascii: " "):
                 keyboard.recenter()
-                tracker.recenter()
+                session.recenter()
             case UInt8(ascii: "m"): monoMode.toggle(); applySources()
             case UInt8(ascii: "["):
                 leftAzimuth = min(leftAzimuth + 5, 0)
@@ -373,194 +235,43 @@ func runRender(_ arguments: [String]) {
                 leftAzimuth = max(leftAzimuth - 5, -180)
                 rightAzimuth = min(rightAzimuth + 5, 180)
                 applySources()
-            case UInt8(ascii: "s"):
-                bypassOn.toggle()
-                setBypass(renderState, bypassOn)
-                // Pressed while the output device is away, this is the choice the
-                // user wants when audio comes back — otherwise recovery would
-                // restore the setting from before the disconnect and look like the
-                // keypress was ignored.
-                if !engine.isRunning { bypassBeforeLoss = bypassOn }
+            // Read the current position from the session rather than from a mirror of
+            // our own: a device loss forces bypass on and recovery puts it back, so a
+            // local copy would be stale exactly when the user reaches for the key.
+            case UInt8(ascii: "s"): session.setBypass(!session.isBypassed)
             case UInt8(ascii: "d"): keyboard.toggleProbe()
             case UInt8(ascii: "k"):
                 keyboardSource.toggle()
-                // Hand the handoff over before the loop's next publish, so the two
-                // sources never write in the same instant.
-                tracker.publishesOrientation = !keyboardSource
-                if !keyboardSource { tracker.recenter() }
-                if calibrationRun != nil {
-                    // Switching away mid-sweep would leave the correction stuck at
-                    // identity with nothing collecting samples.
-                    calibrationRun = nil
-                    tracker.correction = correction
-                    print("\ncalibration abandoned — source switched")
-                }
-            case UInt8(ascii: "c"):
-                if keyboardSource {
-                    print("\ncalibration needs the sensor — press k first")
-                } else {
-                    // Collect RAW relative quaternions: §3.3 solves for the axis
-                    // in sensor coordinates, so any correction already in force must
-                    // come off first or the solver sees data it has already fixed.
-                    tracker.correction = .identity
-                    calibrationRun = CalibrationRun(seconds: 8)
-                    print("\ncalibrating: turn your head left and right for 8 seconds")
-                }
-            case UInt8(ascii: "b"):
-                // BUILD_SPEC §5.5 as amended: the buds sometimes reconnect without
-                // advertising the head-tracker node, and nothing on this side can
-                // make them. Cycling the link is the one lever we have.
-                //
-                // On its own thread, because the cycle blocks for several seconds and
-                // this loop is what performs audio recovery and draws the status
-                // line. Blocking here would freeze both for exactly the window in
-                // which the audio device disappears and comes back.
-                if reconnectDeadline != nil {
-                    print("\r\u{1B}[Kreconnect already in progress")
-                } else if let address = bluetoothAddress(fromDeviceUID: output.uid) {
-                    sensorBeforeReconnect = tracker.isConnected
-                    reconnectDeadline = Date().addingTimeInterval(15)
-                    print("\r\u{1B}[Kreconnecting the buds — audio will stop for a few seconds")
-                    Thread.detachNewThread { cycleBluetoothLink(address: address) }
-                } else {
-                    print("\r\u{1B}[K\(output.name) has no Bluetooth address — cannot reconnect")
-                }
+                session.setSource(keyboardSource ? .keyboard : .sensor)
+            case UInt8(ascii: "c"): session.beginCalibration()
+            case UInt8(ascii: "b"): session.requestReconnect()
             case UInt8(ascii: "q"): running = false
             default: break
             }
         }
 
-        if keyboardSource {
-            keyboard.publish()
-        } else if let run = calibrationRun {
-            // During a calibration sweep the sensor still drives the renderer; the
-            // samples are collected from the same stream.
-            //
-            // The `c` key set tracker.correction to identity before this began, so
-            // these samples are RAW relative quaternions. Solving §3.3's axis from
-            // already-corrected data would find a near-vertical axis, produce a
-            // near-identity correction, and silently throw away the real tilt.
-            run.add(readOrientation(handoff))
-            if Date() >= run.deadline {
-                calibrationRun = nil
-                do {
-                    let axis = try solveYawAxis(run.collected())
-                    correction = yawCorrection(forAxis: axis)
-                    tracker.correction = correction
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "d MMM"
-                    let label = formatter.string(from: Date())
-                    try saveCalibration(axis, savedAt: label, to: calibrationURL)
-                    calibrationLabel = label
-                    print("\ncalibration complete — saved")
-                } catch {
-                    // Restore whatever correction was in force before the attempt;
-                    // a failed calibration must not leave the renderer uncorrected.
-                    tracker.correction = correction
-                    print("\n\(error)")
-                }
-            }
-        }
+        if keyboardSource { keyboard.publish() }
 
-        // Handled here rather than in the watcher's callback so `bypassOn`, the
-        // status line and the `s` key cannot disagree about what the renderer is
-        // doing — and because taking IO down and putting it back up belongs on one
-        // thread, which is this one.
-        if let change = deviceChange.take() {
-            if change == .gone, engine.isRunning {
-                // Stop rather than merely bypass. Bypass only changes what the
-                // output proc computes, and by this point that proc is bound to a
-                // device ID that no longer exists; leaving the input proc running
-                // would also fill a ring nothing is draining.
-                bypassBeforeLoss = bypassOn
-                engine.stop()
-                bypassOn = true
-                setBypass(renderState, true)
-                print("\r\u{1B}[Koutput device disappeared — audio paused; reconnect the buds")
-            }
-            // Any change means the retry below should not sit out its interval.
-            nextReacquire = .distantPast
-        }
-
-        // The recovery itself. A reconnect gives the buds a NEW AudioObjectID, so
-        // the only way back is to re-resolve by UID and build fresh IOProcs.
-        //
-        // Retried on a timer instead of purely on the listener's callback because
-        // the buds routinely come back on HFP, or mid sample-rate change, and turn
-        // usable a second or two later with no further device-list event to notice
-        // it by.
-        if !engine.isRunning, Date() >= nextReacquire {
-            nextReacquire = Date().addingTimeInterval(1)
-            do {
-                if try engine.reacquireOutput() {
-                    bypassOn = bypassBeforeLoss
-                    setBypass(renderState, bypassOn)
-                    lastReacquireError = nil
-                    print("\r\u{1B}[Koutput device back — audio resumed")
-                }
-            } catch {
-                // The same failure repeats every second while the buds sit in HFP.
-                // Say it once, and again only if it changes.
-                let text = "\(error)"
-                if text != lastReacquireError {
-                    lastReacquireError = text
-                    print("\r\u{1B}[K\(text)")
-                }
-            }
-        }
+        snapshot = session.tick()
 
         // Printing allocates and takes locks, so it happens here on the control
-        // thread and never in an IOProc. The counters are atomics the audio
-        // thread writes and this loop reads.
-        for message in messages.drain() {
-            print("\r\u{1B}[K\(message)")
-        }
+        // thread and never in an IOProc.
+        for message in session.drainMessages() { printMessage(message) }
 
-        // Design spec §5.4's two "where did the sensor go" messages. They belong
-        // here rather than in the tracker because only this loop can compare the HID
-        // state against whether the audio device is still present — which is exactly
-        // what separates another device taking the sensor over multipoint from the
-        // buds being switched off. Multipoint suppresses the HID node while audio
-        // keeps working, and it is the first thing to suspect when tracking never
-        // starts.
-        //
-        // `engine.isRunning`, not a HAL lookup: this runs 25 times a second, and
-        // `DeviceDiscovery.deviceExists` enumerates and describes every device in
-        // the system on each call. The engine already tracks exactly this, kept
-        // current by the device listener and by `reacquireOutput()` above.
-        let trackerState = tracker.state
-
-        // The `b` verdict. Deliberately reported from the observed state afterwards
-        // rather than from whether the IOBluetooth calls returned success: the link
-        // coming back and the head tracker coming back are different questions, and
-        // only the second one is why anyone pressed the key.
-        if let deadline = reconnectDeadline, Date() >= deadline {
-            reconnectDeadline = nil
-            let outcome = reconnectOutcome(sensorBefore: sensorBeforeReconnect,
-                                           sensorAfter: tracker.isConnected,
-                                           audioAfter: engine.isRunning)
-            print("\r\u{1B}[K\(outcome.message)")
-        }
-
-        if let message = absence.update(state: trackerState,
-                                        audioAlive: engine.isRunning,
-                                        at: Date().timeIntervalSince(startedAt)) {
-            print("\r\u{1B}[K\(message)")
-        }
-
-        let stats = engine.stats
         // `output lost` rather than `passthrough` while IO is down: passthrough is
         // a thing you can hear, and this state is silence. Same width as the other
         // two so the fields after it do not jump.
-        let mode = !engine.isRunning ? "output lost" : (bypassOn ? "passthrough" : "binaural   ")
+        let mode = !snapshot.engineRunning
+            ? "output lost"
+            : (snapshot.bypassed ? "passthrough" : "binaural   ")
         let sourceLabel: String
-        if keyboardSource {
+        if snapshot.source == .keyboard {
             sourceLabel = "keyboard      "
-        } else if calibrationRun != nil {
+        } else if snapshot.calibratingSecondsRemaining != nil {
             sourceLabel = "calibrating   "
         } else {
-            switch tracker.state {
-            case .tracking:  sourceLabel = String(format: "tracking %4.1f Hz", tracker.reportsPerSecond)
+            switch snapshot.tracking {
+            case .tracking:  sourceLabel = String(format: "tracking %4.1f Hz", snapshot.reportsPerSecond)
             case .stalled:   sourceLabel = "sensor idle   "
             case .removed:   sourceLabel = "disconnected  "
             case .searching: sourceLabel = "no sensor     "
@@ -569,15 +280,10 @@ func runRender(_ arguments: [String]) {
         // The probe silently adds latency, so it announces itself; mono and source
         // spread are audible the moment they change and do not need a readout.
         let probe = keyboard.probeEnabled ? "  probe +\(keyboard.probeDelayMilliseconds)ms" : ""
-        // Negated: `rotateIntoHead` reports where the world went, and the world
-        // counter-rotates. Stage 1 printed head angles, so these stay head angles.
-        let orientation = readOrientation(handoff)
-        let (azimuth, elevation) = angles(rotateIntoHead(orientation, Vector3(x: 1, y: 0, z: 0)))
-        let yaw = -(azimuth > 180 ? azimuth - 360 : azimuth)
         print(String(format: "\ryaw %+6.1f  pitch %+5.1f  roll %+5.1f  %@  %@  cal %@  under %llu  RT %u%@  ",
-                     yaw, -elevation, rollDegrees(orientation),
-                     sourceLabel, mode, calibrationLabel,
-                     stats.underruns, rt_trap_violation_count(), probe),
+                     snapshot.yawDegrees, snapshot.pitchDegrees, snapshot.rollDegrees,
+                     sourceLabel, mode, snapshot.calibrationLabel,
+                     snapshot.underruns, snapshot.rtTotal, probe),
               terminator: "")
         fflush(stdout)
 
@@ -586,22 +292,19 @@ func runRender(_ arguments: [String]) {
         usleep(40_000)
     }
 
-    // Read BEFORE stopping: `stop()` opens a teardown window and resets the
-    // rendering-window baseline, so asking afterwards would always report zero.
-    let whileRendering = engine.violationsWhileRendering
-    let restarts = engine.outputRestarts
+    // Taken from the last snapshot, i.e. from BEFORE stopping: `stop()` opens a
+    // teardown window and resets the rendering-window baseline, so asking afterwards
+    // would always report zero.
+    let whileRendering = snapshot.rtWhileRendering
+    let restarts = snapshot.outputRestarts
 
-    engine.stop()
-    tracker.stop()
+    session.stop()
     restoreTerminal()
 
-    print("frames overflowed: \(binauralFrameOverflows(renderState))")
-    print("filter changes:    \(binauralFilterChanges(renderState))")
+    print("frames overflowed: \(session.frameOverflows)")
+    print("filter changes:    \(session.filterChanges)")
     print(rtReport(total: rt_trap_violation_count(),
                    whileRendering: whileRendering,
                    restarts: restarts,
                    overflowed: rt_trap_overflowed()))
-
-    destroyBinauralState(renderState)
-    destroyOrientationHandoff(handoff)
 }
