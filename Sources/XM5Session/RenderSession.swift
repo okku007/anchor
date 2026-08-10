@@ -122,7 +122,13 @@ public final class RenderSession {
     /// Task 8 switches the system output onto BlackHole and puts it back; both need
     /// the UID rather than the ID, because IDs do not survive a reconnect.
     private let blackHoleUID: String
-    private let markerStore = RoutingMarkerStore(url: defaultRoutingMarkerURL())
+    /// `lazy` because `defaultRoutingMarkerURL()` creates the Application Support
+    /// directory as a side effect of answering. A stored-property default would run
+    /// that in the init prologue — before the table, device and HFP guards below — so
+    /// a run that dies on "Required devices missing" would leave a directory behind
+    /// that it never wrote anything into. Control thread only, like everything else
+    /// here, so `lazy`'s lack of synchronisation costs nothing.
+    private lazy var markerStore = RoutingMarkerStore(url: defaultRoutingMarkerURL())
 
     // MARK: Front-end facing identity
 
@@ -164,6 +170,16 @@ public final class RenderSession {
     // off-thread.
     private var reconnectDeadline: Date?
     private var sensorBeforeReconnect = false
+    /// True once `stop()` has run, until the next `start()`.
+    ///
+    /// `stop()` is called twice on an ordinary quit: once by the front-end, and once
+    /// by `deinit` as the safety net for a session that is simply dropped. Everything
+    /// it does today is separately idempotent, but that is luck rather than design —
+    /// anything added inside it later inherits the double call. The system-output
+    /// restore is the case that makes this matter: the second one would fire after the
+    /// front-end has finished and the user may already have chosen an output device
+    /// themselves, silently overriding them. Gate the method, not the things in it.
+    private var stopped = false
 
     // MARK: Construction
 
@@ -287,6 +303,9 @@ public final class RenderSession {
     public var isRunning: Bool { engine.isRunning }
 
     public func start() throws {
+        // Re-arms `stop()`. Set before the engine, not after, so a `start()` that
+        // throws half way still leaves a `stop()` able to tear down what did come up.
+        stopped = false
         do {
             try engine.start()
         } catch {
@@ -304,6 +323,8 @@ public final class RenderSession {
     }
 
     public func stop() {
+        guard !stopped else { return }
+        stopped = true
         engine.stop()
         tracker.stop()
     }
