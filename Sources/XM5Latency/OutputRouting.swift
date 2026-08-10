@@ -67,3 +67,34 @@ public enum SystemOutput {
                                           &id) == noErr
     }
 }
+
+/// Where the marker lives. Beside the saved calibration, so everything this tool
+/// persists is in one place the user can delete.
+public func defaultRoutingMarkerURL() -> URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                        in: .userDomainMask)[0]
+        .appendingPathComponent("xm5-latency", isDirectory: true)
+    try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    return base.appendingPathComponent("output-routing.json")
+}
+
+public struct RoutingMarkerStore {
+    private let url: URL
+
+    public init(url: URL) { self.url = url }
+
+    /// Unreadable or malformed reads as absent. A truncated write from a crash must
+    /// not cost the next launch; losing the marker costs one manual output change.
+    public func load() -> RoutingMarker? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(RoutingMarker.self, from: data)
+    }
+
+    public func save(_ marker: RoutingMarker) throws {
+        try JSONEncoder().encode(marker).write(to: url, options: .atomic)
+    }
+
+    public func clear() {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
