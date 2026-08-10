@@ -52,6 +52,20 @@ final class OrientationHandoffTests: XCTestCase {
     /// deterministic test for that. The split exists because a throttle light enough
     /// to reliably catch a slot-count regression reintroduces false positives from
     /// OS scheduling jitter — a regime the three-slot design never claims to handle.
+    ///
+    /// **Its power against a real visibility bug is low, and that was measured, not
+    /// assumed.** Moving the index's release store to *before* the ten payload
+    /// writes — the exact bug this test is named for — was caught in only one run of
+    /// five, and after this test was corrected, in none of five. The reason is
+    /// structural: a reader that observes the new index too early almost always sees
+    /// the slot's previous contents, which are a *complete, previously published*
+    /// quaternion and therefore a member. Only a read landing inside the handful of
+    /// nanoseconds during which the payload is half-written is detectable at all.
+    ///
+    /// So treat a pass here as a smoke test, not as proof the handoff is race-free.
+    /// The release-acquire pairing is upheld by review of `publishOrientationPair`
+    /// and `readOrientationSample`, and by the rate argument in the handoff's own doc
+    /// comment — not by this test.
     func testConcurrentReaderNeverSeesATornQuaternion() {
         let handoff = makeOrientationHandoff()
         defer { destroyOrientationHandoff(handoff) }
@@ -62,8 +76,21 @@ final class OrientationHandoffTests: XCTestCase {
             let f = Float(i + 1)
             return Quaternion(w: f * 1000, x: f * 100, y: f * 10, z: f)
         }
+        // Identity counts as legitimately observable, and leaving it out is what made
+        // this test fail about one run in ten: `makeOrientationHandoff` deliberately
+        // fills every slot with identity so that a reader arriving before the first
+        // publish gets "no rotation" rather than an all-zero quaternion. The reader
+        // below starts concurrently with the writer, so whenever it wins the race to
+        // the first read it saw exactly that, and counted the documented initial
+        // state as tearing. The signature was unmistakable in hindsight: always
+        // exactly one offender, at read #1, out of millions of reads.
+        //
+        // Allowing it costs no detection power. Every published component above is
+        // non-zero and none is 1, so no mixture of two published quaternions can
+        // produce (1, 0, 0, 0). A torn read still cannot pass this filter.
         let isMember: @Sendable (Quaternion) -> Bool = { q in
-            published.contains { $0.w == q.w && $0.x == q.x && $0.y == q.y && $0.z == q.z }
+            if q.w == 1 && q.x == 0 && q.y == 0 && q.z == 0 { return true }
+            return published.contains { $0.w == q.w && $0.x == q.x && $0.y == q.y && $0.z == q.z }
         }
 
         let deadline = Date(timeIntervalSinceNow: 1.0)
@@ -71,14 +98,24 @@ final class OrientationHandoffTests: XCTestCase {
         let readsDone = expectation(description: "reader finished")
 
         DispatchQueue.global().async {
-            // Writer: publish on a light throttle until deadline. The 25 Hz design rate
-            // is 40 ms per write. A 2 ms throttle respects that envelope while creating
-            // genuine concurrency with the reader.
+            // 2 ms, against a 40 ms design rate, purely to maximise the number of
+            // publishes racing the reader.
+            //
+            // If this test ever flakes again, read the offending value before
+            // touching the handoff. A mixture of two *published* quaternions means
+            // the writer lapped the reader — three slots are recycled every third
+            // publish, so 2 ms per write leaves only a 6 ms window, and a reader
+            // descheduled longer than that can assemble a value from two writes.
+            // That is a regime `OrientationHandoff` explicitly does not claim to
+            // survive (its doc comment rests correctness on the sensor's ~25 Hz),
+            // so the fix would be to slow this writer to 40 ms, not to change the
+            // handoff. Production has the full 120 ms margin against a ten-float
+            // read, which is why the design gets away without a seqlock.
             var i = 0
             while Date() < deadline {
                 publishOrientation(handoff, published[i % published.count])
                 i += 1
-                usleep(2000)  // 2 ms: much faster than 40 ms design rate
+                usleep(2_000)
             }
             writesDone.fulfill()
         }
@@ -87,10 +124,17 @@ final class OrientationHandoffTests: XCTestCase {
             // Reader: spin reading until deadline, creating genuine concurrent window
             // with the writer.
             var torn = 0
+            var firstOffender: Quaternion? = nil
             while Date() < deadline {
-                if !isMember(readOrientation(handoff)) { torn += 1 }
+                let q = readOrientation(handoff)
+                if !isMember(q) {
+                    torn += 1
+                    if firstOffender == nil { firstOffender = q }
+                }
             }
-            XCTAssertEqual(torn, 0, "observed \(torn) quaternions that were never published")
+            XCTAssertEqual(torn, 0,
+                           "observed \(torn) quaternions that were never published; "
+                           + "first was \(String(describing: firstOffender))")
             readsDone.fulfill()
         }
 
