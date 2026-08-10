@@ -38,6 +38,8 @@ public final class HIDHeadTracker: @unchecked Sendable {
     private var stopRequested = false
     /// Guarded by `lock`.
     private var reportRate: Double = 0
+    /// Guarded by `lock`. False while another source owns the handoff.
+    private var publishing = true
 
     private var thread: Thread?
 
@@ -68,6 +70,18 @@ public final class HIDHeadTracker: @unchecked Sendable {
     /// Observed report rate, for the status line. A silently degraded link reads as
     /// sluggish tracking otherwise.
     public var reportsPerSecond: Double { lock.withLock { reportRate } }
+
+    /// Whether reports reach the handoff.
+    ///
+    /// `OrientationHandoff` is single-writer, so the keyboard source and this one
+    /// must never publish at once. Flipping this takes the same lock the publish
+    /// itself holds, which is what makes the changeover safe rather than merely
+    /// unlikely: a report already inside `inputReport` either published before the
+    /// flip or sees the new value, never both.
+    public var publishesOrientation: Bool {
+        get { lock.withLock { publishing } }
+        set { lock.withLock { publishing = newValue } }
+    }
 
     public init(handoff: OrientationHandoff) {
         self.handoff = handoff
@@ -221,16 +235,22 @@ public final class HIDHeadTracker: @unchecked Sendable {
             rate = 0
         }
 
-        let (orientation, action): (Quaternion, TrackingAction) = lock.withLock {
+        let action: TrackingAction = lock.withLock {
             reportRate = rate
-            return session.received(report, at: time)
+            let (orientation, action) = session.received(report, at: time)
+            if publishing {
+                publishOrientationPair(handoff,
+                                       previousQuaternion, previousTime,
+                                       orientation, stamp)
+            }
+            // Kept current even while another source publishes. Resuming with a
+            // stale `previousTime` would hand the audio thread a pair spanning the
+            // whole interlude, and `interpolatedOrientation` would start that span
+            // at its old endpoint — a jump backwards, then a slow crawl forwards.
+            previousQuaternion = orientation
+            previousTime = stamp
+            return action
         }
-
-        publishOrientationPair(handoff,
-                               previousQuaternion, previousTime,
-                               orientation, stamp)
-        previousQuaternion = orientation
-        previousTime = stamp
 
         emit(action)
     }

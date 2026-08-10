@@ -600,9 +600,9 @@ case let other:
       soak [--seconds N]                       dropouts, clock drift, IOProc load
       selftest [--trials N]                    validate the rig against built-in speakers
       report [--trials N] [--soak-seconds N]   full run; writes docs/latency.md
-      render [--buffer N] [--az-left D] [--az-right D]
-             [--probe-delay-ms N] [--hrir PATH] [--bypass] [--no-trap]
-                                               binaural render, keyboard-driven
+      render [--buffer N] [--az-left D] [--az-right D] [--probe-delay-ms N]
+             [--hrir PATH] [--bypass] [--no-trap] [--keyboard] [--no-calibration]
+                                               binaural render with head tracking
     """)
     exit(other == nil ? 1 : 2)
 }

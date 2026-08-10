@@ -4,6 +4,7 @@ import Foundation
 import RTPrimitives
 import XM5Latency
 import XM5Render
+import XM5Tracking
 
 /// Terminal raw mode, saved and restored.
 ///
@@ -86,6 +87,64 @@ private final class KeyboardTracker {
     }
 }
 
+/// Collects samples for the §3.3 calibration sweep.
+///
+/// Eight seconds is BUILD_SPEC §3.3's window. Only the render loop touches the
+/// samples, but the deadline and the array live together so the loop has one thing
+/// to hold and one thing to clear.
+private final class CalibrationRun {
+    private var samples: [Quaternion] = []
+    let deadline: Date
+
+    init(seconds: Double) {
+        deadline = Date().addingTimeInterval(seconds)
+    }
+
+    func add(_ q: Quaternion) {
+        samples.append(q)
+    }
+
+    func collected() -> [Quaternion] {
+        samples
+    }
+}
+
+/// Messages from the tracker's thread, drained by the render loop.
+///
+/// Announcements arrive on the tracker's own thread. Printing there would interleave
+/// with the status line mid-escape-sequence, so they are queued and printed from the
+/// one thread that owns the terminal.
+private final class MessageQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [String] = []
+
+    func append(_ message: String) {
+        lock.withLock { messages.append(message) }
+    }
+
+    func drain() -> [String] {
+        lock.withLock {
+            let drained = messages
+            messages.removeAll(keepingCapacity: true)
+            return drained
+        }
+    }
+}
+
+/// Roll about the forward axis, in degrees.
+///
+/// On the status line deliberately: BUILD_SPEC §3.3's failure mode is spurious roll
+/// during yaw turns, so bad or stale calibration becomes something you can watch
+/// climb rather than something you vaguely feel as a tilted image.
+///
+/// Negated, like the yaw and pitch beside it, so the numbers describe the head's own
+/// motion rather than the counter-rotating world. Stage 1 printed head angles and an
+/// unannounced sign flip between stages would make two runs impossible to compare.
+private func rollDegrees(_ q: Quaternion) -> Float {
+    let up = rotateIntoHead(conjugate(q), Vector3(x: 0, y: 0, z: 1))
+    return -atan2(up.y, up.z) * 180 / .pi
+}
+
 func runRender(_ arguments: [String]) {
     let bufferFrames = UInt32(intOption(arguments, "--buffer", default: 256))
     let probeMilliseconds = intOption(arguments, "--probe-delay-ms", default: 150)
@@ -143,6 +202,27 @@ func runRender(_ arguments: [String]) {
     var bypassOn = arguments.contains("--bypass")
     var monoMode = false
 
+    // Calibration is loaded before any device work so a rejected file is reported
+    // while the terminal is still in a normal state.
+    var correction = Quaternion.identity
+    var calibrationLabel = "none"
+    let calibrationURL = defaultCalibrationURL()
+    if !arguments.contains("--no-calibration") {
+        do {
+            let saved = try loadCalibration(from: calibrationURL)
+            correction = yawCorrection(forAxis: saved.axis)
+            calibrationLabel = saved.savedAt
+            print("""
+            Using saved calibration from \(saved.savedAt). \
+            If the buds sit differently today, press c to recalibrate.
+            """)
+        } catch CalibrationStoreError.unreadable {
+            // No saved calibration yet is the normal first run, not an error.
+        } catch {
+            print("\(error)")
+        }
+    }
+
     let engine: PassthroughEngine
     do {
         engine = try PassthroughEngine(input: blackHoleIn, output: output,
@@ -166,6 +246,20 @@ func runRender(_ arguments: [String]) {
         exit(5)
     }
 
+    // The sensor is the default source when present. `k` switches. Only one source
+    // publishes at a time, because the handoff is single-writer.
+    var keyboardSource = arguments.contains("--keyboard")
+    let tracker = HIDHeadTracker(handoff: handoff)
+    tracker.correction = correction
+    tracker.publishesOrientation = !keyboardSource
+
+    let messages = MessageQueue()
+    tracker.onAction = { action in
+        guard case .announce(let message) = action else { return }
+        messages.append(message)
+    }
+    tracker.start()
+
     atexit { restoreTerminal() }
     signal(SIGINT) { _ in restoreTerminal(); _exit(130) }
     signal(SIGTERM) { _ in restoreTerminal(); _exit(130) }
@@ -181,11 +275,14 @@ func runRender(_ arguments: [String]) {
       [ ]                narrow / widen source separation
       s                  bypass A/B (binaural <-> passthrough)
       d                  toggle the +\(probeMilliseconds) ms tracking-lag probe
+      k                  switch source (sensor <-> keyboard)
+      c                  calibrate the yaw axis (8 s of turning)
       q                  quit
 
     """)
 
-    let tracker = KeyboardTracker(handoff: handoff, probeDelayMilliseconds: probeMilliseconds)
+    let keyboard = KeyboardTracker(handoff: handoff, probeDelayMilliseconds: probeMilliseconds)
+    var calibrationRun: CalibrationRun?
     var running = true
 
     func applySources() {
@@ -210,18 +307,20 @@ func runRender(_ arguments: [String]) {
                 if read(STDIN_FILENO, &bracket, 1) == 1, bracket == 0x5B,
                    read(STDIN_FILENO, &code, 1) == 1 {
                     switch code {
-                    case 0x41: tracker.pitchDeg = min(tracker.pitchDeg + 2, 80)   // up
-                    case 0x42: tracker.pitchDeg = max(tracker.pitchDeg - 2, -80)  // down
-                    case 0x43: tracker.yawDeg -= 2                                // right
-                    case 0x44: tracker.yawDeg += 2                                // left
+                    case 0x41: keyboard.pitchDeg = min(keyboard.pitchDeg + 2, 80)   // up
+                    case 0x42: keyboard.pitchDeg = max(keyboard.pitchDeg - 2, -80)  // down
+                    case 0x43: keyboard.yawDeg -= 2                                 // right
+                    case 0x44: keyboard.yawDeg += 2                                 // left
                     default: break
                     }
                 }
-            case UInt8(ascii: "0"): tracker.yawDeg = 0
-            case UInt8(ascii: "9"): tracker.yawDeg = -90
-            case UInt8(ascii: "8"): tracker.yawDeg = 180
-            case UInt8(ascii: "7"): tracker.yawDeg = 90
-            case UInt8(ascii: " "): tracker.recenter()
+            case UInt8(ascii: "0"): keyboard.yawDeg = 0
+            case UInt8(ascii: "9"): keyboard.yawDeg = -90
+            case UInt8(ascii: "8"): keyboard.yawDeg = 180
+            case UInt8(ascii: "7"): keyboard.yawDeg = 90
+            case UInt8(ascii: " "):
+                keyboard.recenter()
+                tracker.recenter()
             case UInt8(ascii: "m"): monoMode.toggle(); applySources()
             case UInt8(ascii: "["):
                 leftAzimuth = min(leftAzimuth + 5, 0)
@@ -232,26 +331,102 @@ func runRender(_ arguments: [String]) {
                 rightAzimuth = min(rightAzimuth + 5, 180)
                 applySources()
             case UInt8(ascii: "s"): bypassOn.toggle(); setBypass(renderState, bypassOn)
-            case UInt8(ascii: "d"): tracker.toggleProbe()
+            case UInt8(ascii: "d"): keyboard.toggleProbe()
+            case UInt8(ascii: "k"):
+                keyboardSource.toggle()
+                // Hand the handoff over before the loop's next publish, so the two
+                // sources never write in the same instant.
+                tracker.publishesOrientation = !keyboardSource
+                if !keyboardSource { tracker.recenter() }
+                if calibrationRun != nil {
+                    // Switching away mid-sweep would leave the correction stuck at
+                    // identity with nothing collecting samples.
+                    calibrationRun = nil
+                    tracker.correction = correction
+                    print("\ncalibration abandoned — source switched")
+                }
+            case UInt8(ascii: "c"):
+                if keyboardSource {
+                    print("\ncalibration needs the sensor — press k first")
+                } else {
+                    // Collect RAW relative quaternions: §3.3 solves for the axis
+                    // in sensor coordinates, so any correction already in force must
+                    // come off first or the solver sees data it has already fixed.
+                    tracker.correction = .identity
+                    calibrationRun = CalibrationRun(seconds: 8)
+                    print("\ncalibrating: turn your head left and right for 8 seconds")
+                }
             case UInt8(ascii: "q"): running = false
             default: break
             }
         }
 
-        tracker.publish()
+        if keyboardSource {
+            keyboard.publish()
+        } else if let run = calibrationRun {
+            // During a calibration sweep the sensor still drives the renderer; the
+            // samples are collected from the same stream.
+            //
+            // The `c` key set tracker.correction to identity before this began, so
+            // these samples are RAW relative quaternions. Solving §3.3's axis from
+            // already-corrected data would find a near-vertical axis, produce a
+            // near-identity correction, and silently throw away the real tilt.
+            run.add(readOrientation(handoff))
+            if Date() >= run.deadline {
+                calibrationRun = nil
+                do {
+                    let axis = try solveYawAxis(run.collected())
+                    correction = yawCorrection(forAxis: axis)
+                    tracker.correction = correction
+                    let formatter = DateFormatter()
+                    formatter.dateFormat = "d MMM"
+                    let label = formatter.string(from: Date())
+                    try saveCalibration(axis, savedAt: label, to: calibrationURL)
+                    calibrationLabel = label
+                    print("\ncalibration complete — saved")
+                } catch {
+                    // Restore whatever correction was in force before the attempt;
+                    // a failed calibration must not leave the renderer uncorrected.
+                    tracker.correction = correction
+                    print("\n\(error)")
+                }
+            }
+        }
 
         // Printing allocates and takes locks, so it happens here on the control
         // thread and never in an IOProc. The counters are atomics the audio
         // thread writes and this loop reads.
+        for message in messages.drain() {
+            print("\r\u{1B}[K\(message)")
+        }
+
         let stats = engine.stats
         let mode = bypassOn ? "passthrough" : "binaural   "
-        let probe = tracker.probeEnabled ? "probe +\(tracker.probeDelayMilliseconds)ms" : "probe OFF     "
-        let sources = monoMode
-            ? "mono centre"
-            : String(format: "L %+6.1f  R %+6.1f", leftAzimuth, rightAzimuth)
-        print(String(format: "\ryaw %+6.1f  pitch %+5.1f  %@  %@  %@  under %llu  RT %u  ",
-                     tracker.yawDeg, tracker.pitchDeg, mode, probe, sources,
-                     stats.underruns, rt_trap_violation_count()),
+        let sourceLabel: String
+        if keyboardSource {
+            sourceLabel = "keyboard      "
+        } else if calibrationRun != nil {
+            sourceLabel = "calibrating   "
+        } else {
+            switch tracker.state {
+            case .tracking:  sourceLabel = String(format: "tracking %4.1f Hz", tracker.reportsPerSecond)
+            case .stalled:   sourceLabel = "sensor idle   "
+            case .removed:   sourceLabel = "disconnected  "
+            case .searching: sourceLabel = "no sensor     "
+            }
+        }
+        // The probe silently adds latency, so it announces itself; mono and source
+        // spread are audible the moment they change and do not need a readout.
+        let probe = keyboard.probeEnabled ? "  probe +\(keyboard.probeDelayMilliseconds)ms" : ""
+        // Negated: `rotateIntoHead` reports where the world went, and the world
+        // counter-rotates. Stage 1 printed head angles, so these stay head angles.
+        let orientation = readOrientation(handoff)
+        let (azimuth, elevation) = angles(rotateIntoHead(orientation, Vector3(x: 1, y: 0, z: 0)))
+        let yaw = -(azimuth > 180 ? azimuth - 360 : azimuth)
+        print(String(format: "\ryaw %+6.1f  pitch %+5.1f  roll %+5.1f  %@  %@  cal %@  under %llu  RT %u%@  ",
+                     yaw, -elevation, rollDegrees(orientation),
+                     sourceLabel, mode, calibrationLabel,
+                     stats.underruns, rt_trap_violation_count(), probe),
               terminator: "")
         fflush(stdout)
 
@@ -261,6 +436,7 @@ func runRender(_ arguments: [String]) {
     }
 
     engine.stop()
+    tracker.stop()
     restoreTerminal()
 
     let violations = rt_trap_violation_count()
