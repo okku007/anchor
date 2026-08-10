@@ -325,3 +325,33 @@ public enum DeviceDiscovery {
         return latency
     }
 }
+
+// MARK: - Surviving a reconnect
+
+/// What the HAL's current device list says about an output device already in use.
+public enum OutputDeviceChange: Equatable, Sendable {
+    /// Still present under the ID we hold.
+    case present
+    /// Same device (same UID), new ID — a reconnect. Rebind onto this.
+    case movedTo(AudioObjectID)
+    /// The UID is not in the list at all.
+    case gone
+}
+
+/// Resolves an in-use output device against a device list, by UID.
+///
+/// A Bluetooth disconnect destroys the device's `AudioObjectID`, and the
+/// reconnect mints a new one for the same hardware. Anything still holding the
+/// old ID — an IOProc above all — is bound to a device that no longer exists,
+/// which is silence with no error reported anywhere. The UID is the only
+/// identity that survives the round trip, so this matches on UID and reports
+/// the ID as a consequence rather than the other way round.
+///
+/// Pure, and takes the device list as an argument, so the reconnect decision is
+/// testable without the HAL — see `OutputDeviceReacquireTests`.
+public func outputDeviceChange(currentID: AudioObjectID,
+                               uid: String,
+                               in devices: [AudioDeviceInfo]) -> OutputDeviceChange {
+    guard let match = devices.first(where: { $0.uid == uid }) else { return .gone }
+    return match.id == currentID ? .present : .movedTo(match.id)
+}

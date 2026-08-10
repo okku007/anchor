@@ -131,17 +131,22 @@ private final class MessageQueue: @unchecked Sendable {
     }
 }
 
-/// A one-shot flag raised off the render loop's thread and consumed by it.
-private final class Signal: @unchecked Sendable {
+/// The latest output-device change seen on the HAL's watch queue, consumed by
+/// the render loop.
+///
+/// Only the newest one is kept: a reconnect emits several device-list events in
+/// a row, and the loop's job is to act on where things ended up, not to replay
+/// the sequence.
+private final class DeviceChangeBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var raised = false
+    private var pending: OutputDeviceChange?
 
-    func raise() { lock.withLock { raised = true } }
+    func set(_ change: OutputDeviceChange) { lock.withLock { pending = change } }
 
-    func take() -> Bool {
+    func take() -> OutputDeviceChange? {
         lock.withLock {
-            let was = raised
-            raised = false
+            let was = pending
+            pending = nil
             return was
         }
     }
@@ -278,11 +283,8 @@ func runRender(_ arguments: [String]) {
 
     // BUILD_SPEC §5.5 item 4: the buds vanishing from CoreAudio is a separate
     // failure from the sensor vanishing, and a real disconnect causes both.
-    let outputDeviceLost = Signal()
-    engine.onOutputDeviceLost = {
-        outputDeviceLost.raise()
-        messages.append("output device disappeared — passthrough; reconnect the buds")
-    }
+    let deviceChange = DeviceChangeBox()
+    engine.onOutputDeviceChanged = { change in deviceChange.set(change) }
     engine.watchForDeviceLoss()
 
     atexit { restoreTerminal() }
@@ -308,13 +310,18 @@ func runRender(_ arguments: [String]) {
 
     let keyboard = KeyboardTracker(handoff: handoff, probeDelayMilliseconds: probeMilliseconds)
     var calibrationRun: CalibrationRun?
-    var lastTrackerState = tracker.state
-    var announcedNoSensor = false
-    // Matching is asynchronous; a couple of seconds is long enough that a present
-    // tracker has always arrived, and short enough to be an answer rather than a
-    // silence the user has to interpret.
-    let noSensorDeadline = Date().addingTimeInterval(2)
+    // Matching is asynchronous; the announcer's couple of seconds of grace is long
+    // enough that a present tracker has always arrived, and short enough to be an
+    // answer rather than a silence the user has to interpret.
+    var absence = SensorAbsenceAnnouncer()
+    let startedAt = Date()
     var running = true
+    // The user's own A/B choice, remembered across a disconnect so recovery
+    // restores what they were listening to rather than silently landing them in
+    // passthrough.
+    var bypassBeforeLoss = bypassOn
+    var nextReacquire = Date.distantPast
+    var lastReacquireError: String?
 
     func applySources() {
         if monoMode {
@@ -361,7 +368,14 @@ func runRender(_ arguments: [String]) {
                 leftAzimuth = max(leftAzimuth - 5, -180)
                 rightAzimuth = min(rightAzimuth + 5, 180)
                 applySources()
-            case UInt8(ascii: "s"): bypassOn.toggle(); setBypass(renderState, bypassOn)
+            case UInt8(ascii: "s"):
+                bypassOn.toggle()
+                setBypass(renderState, bypassOn)
+                // Pressed while the output device is away, this is the choice the
+                // user wants when audio comes back — otherwise recovery would
+                // restore the setting from before the disconnect and look like the
+                // keypress was ignored.
+                if !engine.isRunning { bypassBeforeLoss = bypassOn }
             case UInt8(ascii: "d"): keyboard.toggleProbe()
             case UInt8(ascii: "k"):
                 keyboardSource.toggle()
@@ -424,12 +438,51 @@ func runRender(_ arguments: [String]) {
             }
         }
 
-        // Applied here rather than in the watcher's callback so `bypassOn`, the
+        // Handled here rather than in the watcher's callback so `bypassOn`, the
         // status line and the `s` key cannot disagree about what the renderer is
-        // doing.
-        if outputDeviceLost.take() {
-            bypassOn = true
-            setBypass(renderState, true)
+        // doing — and because taking IO down and putting it back up belongs on one
+        // thread, which is this one.
+        if let change = deviceChange.take() {
+            if change == .gone, engine.isRunning {
+                // Stop rather than merely bypass. Bypass only changes what the
+                // output proc computes, and by this point that proc is bound to a
+                // device ID that no longer exists; leaving the input proc running
+                // would also fill a ring nothing is draining.
+                bypassBeforeLoss = bypassOn
+                engine.stop()
+                bypassOn = true
+                setBypass(renderState, true)
+                print("\r\u{1B}[Koutput device disappeared — audio paused; reconnect the buds")
+            }
+            // Any change means the retry below should not sit out its interval.
+            nextReacquire = .distantPast
+        }
+
+        // The recovery itself. A reconnect gives the buds a NEW AudioObjectID, so
+        // the only way back is to re-resolve by UID and build fresh IOProcs.
+        //
+        // Retried on a timer instead of purely on the listener's callback because
+        // the buds routinely come back on HFP, or mid sample-rate change, and turn
+        // usable a second or two later with no further device-list event to notice
+        // it by.
+        if !engine.isRunning, Date() >= nextReacquire {
+            nextReacquire = Date().addingTimeInterval(1)
+            do {
+                if try engine.reacquireOutput() {
+                    bypassOn = bypassBeforeLoss
+                    setBypass(renderState, bypassOn)
+                    lastReacquireError = nil
+                    print("\r\u{1B}[Koutput device back — audio resumed")
+                }
+            } catch {
+                // The same failure repeats every second while the buds sit in HFP.
+                // Say it once, and again only if it changes.
+                let text = "\(error)"
+                if text != lastReacquireError {
+                    lastReacquireError = text
+                    print("\r\u{1B}[K\(text)")
+                }
+            }
         }
 
         // Printing allocates and takes locks, so it happens here on the control
@@ -446,20 +499,23 @@ func runRender(_ arguments: [String]) {
         // buds being switched off. Multipoint suppresses the HID node while audio
         // keeps working, and it is the first thing to suspect when tracking never
         // starts.
+        //
+        // `engine.isRunning`, not a HAL lookup: this runs 25 times a second, and
+        // `DeviceDiscovery.deviceExists` enumerates and describes every device in
+        // the system on each call. The engine already tracks exactly this, kept
+        // current by the device listener and by `reacquireOutput()` above.
         let trackerState = tracker.state
-        if trackerState != lastTrackerState {
-            if trackerState == .removed, DeviceDiscovery.deviceExists(output.id) {
-                print("\r\u{1B}[Ksensor lost: another device may have taken the buds")
-            }
-            lastTrackerState = trackerState
-        }
-        if !announcedNoSensor, trackerState == .searching, Date() >= noSensorDeadline {
-            announcedNoSensor = true
-            print("\r\u{1B}[Kno head tracker — is another device connected to the buds?")
+        if let message = absence.update(state: trackerState,
+                                        audioAlive: engine.isRunning,
+                                        at: Date().timeIntervalSince(startedAt)) {
+            print("\r\u{1B}[K\(message)")
         }
 
         let stats = engine.stats
-        let mode = bypassOn ? "passthrough" : "binaural   "
+        // `output lost` rather than `passthrough` while IO is down: passthrough is
+        // a thing you can hear, and this state is silence. Same width as the other
+        // two so the fields after it do not jump.
+        let mode = !engine.isRunning ? "output lost" : (bypassOn ? "passthrough" : "binaural   ")
         let sourceLabel: String
         if keyboardSource {
             sourceLabel = "keyboard      "
