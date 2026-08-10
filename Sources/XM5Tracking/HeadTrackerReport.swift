@@ -1,11 +1,10 @@
-import Darwin
 import XM5Render
 
 /// Length of an input report from the XM5's head tracker, per BUILD_SPEC §2.5.
 public let headTrackerReportLength = 14
 
 /// One decoded input report.
-public struct HeadTrackerReport {
+public struct HeadTrackerReport: Sendable {
     /// Rotation vector in radians: axis × angle, magnitude is the angle.
     public let vx: Float
     public let vy: Float
@@ -64,7 +63,6 @@ public func decodeHeadTrackerReport(_ bytes: UnsafePointer<UInt8>,
 
 /// BUILD_SPEC §3.1. Reuses `XM5Render`'s implementation, small-angle branch and all,
 /// rather than restating the formula and letting the two drift apart.
-@inline(__always)
 public func quaternion(from report: HeadTrackerReport) -> Quaternion {
     quaternionFromAxisAngle(report.vx, report.vy, report.vz)
 }

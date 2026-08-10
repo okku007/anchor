@@ -16,7 +16,7 @@ let package = Package(
         ),
         .target(
             name: "XM5Tracking",
-            dependencies: ["XM5Render", "RTPrimitives"]
+            dependencies: ["XM5Render"]
         ),
         .target(
             name: "XM5Latency",
@@ -36,7 +36,7 @@ let package = Package(
         ),
         .testTarget(
             name: "XM5TrackingTests",
-            dependencies: ["XM5Tracking", "XM5Render", "RTPrimitives"]
+            dependencies: ["XM5Tracking", "XM5Render"]
         ),
     ]
 )
