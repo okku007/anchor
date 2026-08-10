@@ -200,6 +200,15 @@ public enum DeviceDiscovery {
         return nil
     }
 
+    /// True if `id` is still present in the HAL's device list.
+    ///
+    /// Checked by enumeration rather than by querying the device: a removed device
+    /// answers property queries with an error that is indistinguishable from a
+    /// transient failure, whereas absence from the list is unambiguous.
+    public static func deviceExists(_ id: AudioObjectID) -> Bool {
+        all().contains { $0.id == id }
+    }
+
     @discardableResult
     public static func setBufferFrameSize(_ id: AudioObjectID, _ frames: UInt32) -> Bool {
         var address = AudioObjectPropertyAddress(

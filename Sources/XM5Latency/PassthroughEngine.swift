@@ -259,6 +259,18 @@ public final class PassthroughEngine {
     /// the first `stop()`.
     private var trapArmed = false
 
+    /// Called on `deviceWatchQueue` when the output device disappears from the HAL.
+    /// `render` uses it to drop to passthrough and say why.
+    ///
+    /// `@Sendable` and not on the main queue on purpose: `render`'s loop owns the
+    /// main thread in a `usleep` cycle and never returns to the run loop, so a block
+    /// dispatched to `DispatchQueue.main` would sit in the queue forever and the
+    /// recovery would never fire.
+    public var onOutputDeviceLost: (@Sendable () -> Void)?
+
+    private let deviceWatchQueue = DispatchQueue(label: "xm5.device-watch")
+    private var deviceListListener: AudioObjectPropertyListenerBlock?
+
     public init(input: AudioDeviceInfo,
                 output: AudioDeviceInfo,
                 bufferFrames: UInt32,
@@ -315,7 +327,41 @@ public final class PassthroughEngine {
         statePointer.initialize(to: state)
     }
 
+    /// Registers for HAL device-list changes so a disappearing output device is
+    /// noticed rather than assumed away (BUILD_SPEC §5.5 item 4).
+    ///
+    /// Main thread only. The block runs on `deviceWatchQueue`, never on an IOProc.
+    public func watchForDeviceLoss() {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+
+        let outputID = output.id
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            if !DeviceDiscovery.deviceExists(outputID) {
+                self.onOutputDeviceLost?()
+            }
+        }
+        deviceListListener = listener
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                            &address, deviceWatchQueue, listener)
+    }
+
+    private func stopWatchingForDeviceLoss() {
+        guard let listener = deviceListListener else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                               &address, deviceWatchQueue, listener)
+        deviceListListener = nil
+    }
+
     deinit {
+        stopWatchingForDeviceLoss()
         stop()
         destroyRingBuffer(statePointer.pointee.ring)
         rt_atomic_free(statePointer.pointee.procTicksTotal)

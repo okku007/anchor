@@ -131,6 +131,22 @@ private final class MessageQueue: @unchecked Sendable {
     }
 }
 
+/// A one-shot flag raised off the render loop's thread and consumed by it.
+private final class Signal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+
+    func raise() { lock.withLock { raised = true } }
+
+    func take() -> Bool {
+        lock.withLock {
+            let was = raised
+            raised = false
+            return was
+        }
+    }
+}
+
 /// Roll about the forward axis, in degrees.
 ///
 /// On the status line deliberately: BUILD_SPEC §3.3's failure mode is spurious roll
@@ -259,6 +275,15 @@ func runRender(_ arguments: [String]) {
         messages.append(message)
     }
     tracker.start()
+
+    // BUILD_SPEC §5.5 item 4: the buds vanishing from CoreAudio is a separate
+    // failure from the sensor vanishing, and a real disconnect causes both.
+    let outputDeviceLost = Signal()
+    engine.onOutputDeviceLost = {
+        outputDeviceLost.raise()
+        messages.append("output device disappeared — passthrough; reconnect the buds")
+    }
+    engine.watchForDeviceLoss()
 
     atexit { restoreTerminal() }
     signal(SIGINT) { _ in restoreTerminal(); _exit(130) }
@@ -391,6 +416,14 @@ func runRender(_ arguments: [String]) {
                     print("\n\(error)")
                 }
             }
+        }
+
+        // Applied here rather than in the watcher's callback so `bypassOn`, the
+        // status line and the `s` key cannot disagree about what the renderer is
+        // doing.
+        if outputDeviceLost.take() {
+            bypassOn = true
+            setBypass(renderState, true)
         }
 
         // Printing allocates and takes locks, so it happens here on the control
