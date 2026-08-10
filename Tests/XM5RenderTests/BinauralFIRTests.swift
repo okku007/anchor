@@ -405,9 +405,9 @@ final class BinauralFIRTests: XCTestCase {
         let halfway = renderSteadyState(state)
 
         // The tolerance absorbs wall time elapsing between the publish and the render:
-        // this table's gain moves one unit per 90 degrees, and alpha drifts 0.05 per
-        // millisecond of it, so 0.15 covers ~3 ms while still failing the 1.0-unit gap
-        // that no interpolation at all would produce.
+        // this table's gain moves one unit per 90 degrees over the 180 degree sweep, so
+        // gain drifts 0.1 per millisecond, and 0.15 covers ~1.5 ms while still failing
+        // the 1.0-unit gap that no interpolation at all would produce.
         XCTAssertEqual(interpolated, halfway, accuracy: 0.15,
                        "the render must use the interpolated orientation")
     }

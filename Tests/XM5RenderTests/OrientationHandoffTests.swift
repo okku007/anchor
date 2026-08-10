@@ -145,34 +145,75 @@ final class OrientationHandoffTests: XCTestCase {
     /// The widened payload is 10 floats, so a torn read can now mix halves of two
     /// different publishes. The writer always publishes a pair whose endpoints are
     /// equal, so any read where they differ is a tear.
+    ///
+    /// **The `usleep` below is the precondition under test, not an accident — do not
+    /// delete it.** `OrientationHandoff`'s tear-freedom is a rate claim, not an
+    /// unconditional one: see "Correctness rests on a rate argument" at
+    /// `OrientationHandoff.swift:19-33`. It holds only because a slot is reused no
+    /// faster than every ~120 ms (the sensor's ~25 Hz), ten times slower than the
+    /// reader's ~11.6 ms hold time on the real-time-scheduled audio thread. This test
+    /// used to publish 200,000 times with no delay at all, reusing a slot every few
+    /// nanoseconds — far *below* even an uncontended read — so it tore on roughly 1
+    /// in 100,000 reads. That is the design working exactly as documented at a rate
+    /// it never promised to survive, not a bug, and no amount of tightening the
+    /// assertion, adding a seqlock, or relaxing the tear count fixes a test that
+    /// violates its own subject's precondition. Throttling the writer to the design's
+    /// actual envelope is the fix.
     func testConcurrentReaderNeverSeesAHalfWrittenPair() {
         let handoff = makeOrientationHandoff()
         defer { destroyOrientationHandoff(handoff) }
 
         let writesDone = expectation(description: "writer finished")
         let readsDone = expectation(description: "reader finished")
-        let iterations = 200_000
+
+        // 1 ms between publishes reuses a slot every ~3 ms (three slots, round-robin).
+        // The reader's own cost — one acquire load plus ten plain float reads — is
+        // tens of nanoseconds, so this margin is ~1e5x, well past the 10x the design
+        // claims. 2,000 publishes cycles every slot ~650 times over while keeping the
+        // run near a couple of seconds.
+        //
+        // This reader thread carries no real-time scheduling guarantee, unlike the
+        // audio thread the design's 11.6 ms bound describes, so under deliberately
+        // induced heavy CPU contention (e.g. saturating every core) it can still be
+        // preempted long enough to tear no matter how generous the throttle — that is
+        // the OS-scheduling-jitter regime `testConcurrentReaderNeverSeesATornQuaternion`'s
+        // doc comment above already calls out as one "the three-slot design never
+        // claims to handle." This test verifies tear-freedom at the rate the design
+        // assumes, under ordinary system load, not under adversarial core saturation.
+        let publishCount = 2_000
+        // Boxed the same way `OrientationHandoff` boxes its own raw pointers: the
+        // pointer is safe to share because it is only ever touched through the
+        // atomic release/acquire pair below, but the compiler can't see that.
+        struct AtomicFlag: @unchecked Sendable { let cell: OpaquePointer }
+        let writerDone = AtomicFlag(cell: rt_atomic_alloc(0))
+        defer { rt_atomic_free(writerDone.cell) }
 
         DispatchQueue.global().async {
-            for i in 0..<iterations {
+            for i in 0..<publishCount {
                 let f = Float(i % 8 + 1)
                 let q = Quaternion(w: f * 1000, x: f * 100, y: f * 10, z: f)
                 publishOrientationPair(handoff, q, f, q, f)
+                usleep(1000)  // 1 ms — see the doc comment above; load-bearing, not incidental.
             }
+            rt_atomic_store_release(writerDone.cell, 1)
             writesDone.fulfill()
         }
 
         DispatchQueue.global().async {
+            // Spin until the writer signals done, rather than a fixed read count, so
+            // the reader keeps covering the entire run regardless of how long it takes.
             var torn = 0
-            for _ in 0..<iterations {
+            var observedPublished = 0
+            while rt_atomic_load_acquire(writerDone.cell) == 0 {
                 let sample = readOrientationSample(handoff)
                 // Reconstruct f from qPrev.z (the unscaled component).
                 let f = sample.qPrev.z
                 // Every float is predictable from f; check that all ten match.
                 // Skip the validation if f is uninitialized (0), catching only
                 // actual published reads.
-                if f > 0 && (
-                    sample.qPrev.w != f * 1000 ||
+                guard f > 0 else { continue }
+                observedPublished += 1
+                if sample.qPrev.w != f * 1000 ||
                     sample.qPrev.x != f * 100 ||
                     sample.qPrev.y != f * 10 ||
                     sample.qNext.w != f * 1000 ||
@@ -180,14 +221,17 @@ final class OrientationHandoffTests: XCTestCase {
                     sample.qNext.y != f * 10 ||
                     sample.qNext.z != f ||
                     sample.tPrev != f ||
-                    sample.tNext != f) {
+                    sample.tNext != f {
                     torn += 1
                 }
             }
             XCTAssertEqual(torn, 0, "observed \(torn) half-written pairs")
+            // A read count near zero would let this test pass by reading nothing.
+            XCTAssertGreaterThan(observedPublished, 10_000,
+                                 "reader observed too few published samples to be a meaningful check")
             readsDone.fulfill()
         }
 
-        wait(for: [writesDone, readsDone], timeout: 60)
+        wait(for: [writesDone, readsDone], timeout: 30)
     }
 }

@@ -138,11 +138,12 @@ public func readOrientationSample(_ handoff: OrientationHandoff) -> OrientationS
 
 /// Audio thread. The newest sample, with no interpolation.
 ///
-/// `updateFilters` no longer calls this — `interpolatedOrientation` reads
-/// `readOrientationSample` directly, so this function has no production caller as of
-/// the audio-thread interpolation change. Kept because Stage 1's tests still exercise
-/// it directly, and it remains a legitimate, cheaper entry point for any hypothetical
-/// future caller that genuinely does not care about smoothing.
+/// `updateFilters` no longer calls this — it calls `readOrientationSample` itself and
+/// passes the result to `interpolatedOrientation`, which is pure, so this function has
+/// no production caller as of the audio-thread interpolation change. Kept because
+/// Stage 1's tests still exercise it directly, and it remains a legitimate, cheaper
+/// entry point for any hypothetical future caller that genuinely does not care about
+/// smoothing.
 @inline(__always)
 public func readOrientation(_ handoff: OrientationHandoff) -> Quaternion {
     readOrientationSample(handoff).qNext
