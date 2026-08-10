@@ -586,23 +586,21 @@ func runRender(_ arguments: [String]) {
         usleep(40_000)
     }
 
+    // Read BEFORE stopping: `stop()` opens a teardown window and resets the
+    // rendering-window baseline, so asking afterwards would always report zero.
+    let whileRendering = engine.violationsWhileRendering
+    let restarts = engine.outputRestarts
+
     engine.stop()
     tracker.stop()
     restoreTerminal()
 
-    let violations = rt_trap_violation_count()
-    let overflowed = rt_trap_overflowed()
     print("frames overflowed: \(binauralFrameOverflows(renderState))")
     print("filter changes:    \(binauralFilterChanges(renderState))")
-    print("RT violations:     \(violations)" + (overflowed ? " (possible UNDERCOUNT)" : ""))
-    if violations > 0 {
-        print("""
-
-        Allocation was detected on an audio thread. Stage 0 §2.3's reversal
-        condition is met: the render core should move to C. Report this rather
-        than working around it.
-        """)
-    }
+    print(rtReport(total: rt_trap_violation_count(),
+                   whileRendering: whileRendering,
+                   restarts: restarts,
+                   overflowed: rt_trap_overflowed()))
 
     destroyBinauralState(renderState)
     destroyOrientationHandoff(handoff)

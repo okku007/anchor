@@ -282,6 +282,24 @@ public final class PassthroughEngine {
     /// the first `stop()`.
     private var trapArmed = false
 
+    /// The violation count when IO last went up or came down.
+    ///
+    /// Violations accrued between a `stop()` and the `start()` that follows it belong
+    /// to CoreAudio tearing down a dead device's IOProc thread, not to the render
+    /// core. Snapshotting at BOTH edges keeps the measured window to "IO was
+    /// continuously running", which is the only window Stage 0 §2.3 is about. See
+    /// `rtReport`.
+    private var violationsAtWindowStart: UInt32 = 0
+    /// How many times the output device was rebuilt onto a new ID. Reported so a
+    /// non-zero total has a visible explanation.
+    public private(set) var outputRestarts = 0
+
+    /// Violations accrued since IO last came up, i.e. excluding teardown windows.
+    public var violationsWhileRendering: UInt32 {
+        let now = rt_trap_violation_count()
+        return now >= violationsAtWindowStart ? now - violationsAtWindowStart : 0
+    }
+
     /// Called on `deviceWatchQueue` whenever the HAL's device list stops agreeing
     /// with the output device this engine holds — either it vanished or it came
     /// back under a new ID. `.present` is never reported; it is the quiet case.
@@ -424,6 +442,7 @@ public final class PassthroughEngine {
                                             sampleRate: sampleRate, bufferFrames: bufferFrames)
             output = described
             try start()
+            outputRestarts += 1
             return true
         }
     }
@@ -535,6 +554,9 @@ public final class PassthroughEngine {
             throw EngineError.coreAudio("AudioDeviceStart(input)", status)
         }
         running = true
+        // IO is up: the rendering window starts here, after every allocation the
+        // restart itself caused.
+        violationsAtWindowStart = rt_trap_violation_count()
     }
 
     /// Stops and destroys whatever IOProcs currently exist, regardless of
@@ -544,6 +566,9 @@ public final class PassthroughEngine {
     /// is ever set `true`) as well as from `deinit`. Idempotent: once both IDs
     /// are nil, repeat calls no-op.
     public func stop() {
+        // Before anything is torn down: everything after this point is teardown, and
+        // must not be attributed to rendering.
+        violationsAtWindowStart = rt_trap_violation_count()
         if trapArmed { rt_trap_uninstall() }
         if let inputProcID {
             AudioDeviceStop(input.id, inputProcID)
