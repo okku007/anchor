@@ -200,6 +200,40 @@ public func binauralInputScratch(_ state: UnsafeMutablePointer<BinauralState>)
     state.pointee.scratchInput
 }
 
+/// The orientation to render right now: a SLERP between the two most recent samples,
+/// evaluated one report interval *behind* the newest of them.
+///
+/// **The `- 1` is the whole reason this smooths anything.** The publisher stamps
+/// `tNext` when a report arrives, so every audio-thread read happens after that
+/// instant. Interpolating towards `now` would therefore clamp to 1 on every single
+/// block and step at sensor rate — exactly the behaviour this function exists to
+/// remove, and invisibly, because the clamp turns it into a silent no-op rather than
+/// a NaN or a failing test. Targeting `now - span` instead sweeps `alpha` from 0 to 1
+/// across the window between reports.
+///
+/// The cost is one report interval of tracking lag — 40 ms at the sensor's 25 Hz.
+/// Stage 1 measured +160 ms as undetectable by ear, so that is affordable. Predicting
+/// forward instead would cost nothing in lag but overshoots on every direction
+/// reversal, which IS audible.
+///
+/// `alpha` clamps to 1: past the newest sample the orientation holds and never
+/// extrapolates, which is also what covers a dropout, where `now` runs far beyond
+/// `tNext`.
+///
+/// The `max(..., 1e-6)` guard matters: `tPrev == tNext` on every keyboard publish and
+/// on the first report after a connect. With a zero span the raw quotient is 0/0 —
+/// NaN, which would poison every sample downstream.
+///
+/// Real-time safe: scalars and libm only. Pure, so it is testable without rendering
+/// a block.
+@inline(__always)
+public func interpolatedOrientation(_ sample: OrientationSample, _ now: Float) -> Quaternion {
+    let span = max(sample.tNext - sample.tPrev, 1e-6)
+    let raw = (now - sample.tPrev) / span - 1
+    let alpha = min(max(raw, 0), 1)
+    return slerp(sample.qPrev, sample.qNext, alpha)
+}
+
 /// Recomputes `tapsCurrent` for the current orientation and source directions.
 ///
 /// Filters are stored **time-reversed** so that `vDSP_dotpr` over a forward
@@ -208,24 +242,8 @@ public func binauralInputScratch(_ state: UnsafeMutablePointer<BinauralState>)
 @inline(__always)
 func updateFilters(_ state: UnsafeMutablePointer<BinauralState>) {
     let s = state.pointee
-
-    // Interpolate between the two most recent sensor samples, at the current time.
-    //
-    // `alpha` clamps to 1, which is the no-extrapolation rule in one line: past the
-    // newest sample the orientation holds rather than continuing to rotate. Stage 1's
-    // margin test found +160 ms of tracking lag undetectable, so there is nothing to
-    // buy by predicting forward — and prediction costs overshoot on every reversal,
-    // which IS audible.
-    //
-    // The `max(..., 1e-6)` guard matters: tPrev == tNext on every keyboard publish
-    // and on the first report after a connect, and dividing by zero there would
-    // poison every sample downstream with NaN.
-    let sample = readOrientationSample(s.handoff)
-    let span = max(sample.tNext - sample.tPrev, 1e-6)
-    let raw = (handoffSeconds(s.handoff) - sample.tPrev) / span
-    let alpha = min(max(raw, 0), 1)
-    let q = slerp(sample.qPrev, sample.qNext, alpha)
-
+    let q = interpolatedOrientation(readOrientationSample(s.handoff),
+                                    handoffSeconds(s.handoff))
     let n = vDSP_Length(s.taps)
 
     var source = 0

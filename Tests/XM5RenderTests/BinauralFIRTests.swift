@@ -8,6 +8,26 @@ final class BinauralFIRTests: XCTestCase {
     private let azCount = 4
     private let elCount = 3
 
+    /// Shared tail for building a test table: hash the payload, fill in the header,
+    /// encode it to a temp file, and load it back. `makeUniformTable` and
+    /// `makeDirectionalTable` differ only in how they build `payload`; everything
+    /// from the hash to `HRIRTable(contentsOf:)` used to be duplicated between them.
+    private func makeTable(subject: String, payload: [Float]) throws -> HRIRTable {
+        var hash: UInt64 = 0
+        payload.withUnsafeBytes { hash = fnv1a64($0) }
+        let header = HRIRTableHeader(
+            version: HRIRFormat.version, taps: taps, sampleRate: 44100,
+            azCount: azCount, azStepDeg: 90,
+            elCount: elCount, elStepDeg: 90, elStartDeg: -90,
+            subject: subject, payloadBytes: UInt64(payload.count * 4),
+            payloadHash: hash)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(subject.lowercased())-\(UUID().uuidString).hrir")
+        try encodeHRIRTable(header: header, payload: payload).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return try HRIRTable(contentsOf: url)
+    }
+
     /// A table whose HRIR is the same everywhere: the left ear passes the signal
     /// through unchanged, the right ear delays it by one sample. Direction-
     /// independent on purpose — it isolates the FIR and crossfade arithmetic from
@@ -18,19 +38,7 @@ final class BinauralFIRTests: XCTestCase {
             payload.append(contentsOf: left)
             payload.append(contentsOf: right)
         }
-        var hash: UInt64 = 0
-        payload.withUnsafeBytes { hash = fnv1a64($0) }
-        let header = HRIRTableHeader(
-            version: HRIRFormat.version, taps: taps, sampleRate: 44100,
-            azCount: azCount, azStepDeg: 90,
-            elCount: elCount, elStepDeg: 90, elStartDeg: -90,
-            subject: "UNIFORM", payloadBytes: UInt64(payload.count * 4),
-            payloadHash: hash)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("uniform-\(UUID().uuidString).hrir")
-        try encodeHRIRTable(header: header, payload: payload).write(to: url)
-        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-        return try HRIRTable(contentsOf: url)
+        return try makeTable(subject: "UNIFORM", payload: payload)
     }
 
     private func interleave(_ left: [Float], _ right: [Float]) -> [Float] {
@@ -245,9 +253,13 @@ final class BinauralFIRTests: XCTestCase {
         let input = [Float](repeating: 0.1, count: 512)
         var output = [Float](repeating: 0, count: 512)
 
-        // Vary orientation so the interpolation, blend, reversal and crossfade
-        // paths all run — a static orientation would leave most of the hot path
-        // untested for allocation.
+        // Publish a straddling pair — distinct qPrev/qNext with `now` placed so alpha
+        // lands strictly inside (0, 1) — rather than `publishOrientation`'s
+        // qPrev == qNext. The latter makes `slerp`'s cosine exactly 1, which returns
+        // from the normalised-lerp fast path and never calls `acos` or `sin`, so it
+        // never actually exercised the interpolation path this trap is supposed to
+        // cover. Varying yaw across iterations additionally keeps blend, reversal and
+        // crossfade running at a moving orientation, not just a fixed one.
         rt_trap_install()
         rt_trap_reset()
         rt_trap_mark_current_thread_realtime()
@@ -256,7 +268,11 @@ final class BinauralFIRTests: XCTestCase {
                 var i = 0
                 while i < 500 {
                     let yaw = Float(i) * 0.01
-                    publishOrientation(handoff, quaternionFromAxisAngle(0, 0, yaw))
+                    let now = handoffSeconds(handoff)
+                    let span: Float = 0.02
+                    publishOrientationPair(handoff,
+                                           quaternionFromAxisAngle(0, 0, yaw), now - 1.5 * span,
+                                           quaternionFromAxisAngle(0, 0, yaw + 0.5), now - 0.5 * span)
                     renderBinaural(state, inp.baseAddress!, out.baseAddress!, 256)
                     i += 1
                 }
@@ -275,27 +291,14 @@ final class BinauralFIRTests: XCTestCase {
     /// reveals which direction the renderer actually used.
     private func makeDirectionalTable() throws -> HRIRTable {
         var payload: [Float] = []
-        for el in 0..<elCount {
+        for _ in 0..<elCount {
             for az in 0..<azCount {
                 // Left ear: an impulse scaled by azimuth index. Right ear: silence.
                 payload.append(contentsOf: [Float(az + 1), 0, 0, 0])
                 payload.append(contentsOf: [0, 0, 0, 0])
-                _ = el
             }
         }
-        var hash: UInt64 = 0
-        payload.withUnsafeBytes { hash = fnv1a64($0) }
-        let header = HRIRTableHeader(
-            version: HRIRFormat.version, taps: taps, sampleRate: 44100,
-            azCount: azCount, azStepDeg: 90,
-            elCount: elCount, elStepDeg: 90, elStartDeg: -90,
-            subject: "DIRECTIONAL", payloadBytes: UInt64(payload.count * 4),
-            payloadHash: hash)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("directional-\(UUID().uuidString).hrir")
-        try encodeHRIRTable(header: header, payload: payload).write(to: url)
-        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-        return try HRIRTable(contentsOf: url)
+        return try makeTable(subject: "DIRECTIONAL", payload: payload)
     }
 
     /// Renders one block of constant input and returns the LAST left-ear sample.
@@ -319,7 +322,70 @@ final class BinauralFIRTests: XCTestCase {
         return output[(frames - 1) * 2]
     }
 
-    func testOrientationIsInterpolatedBetweenTheTwoPublishedSamples() throws {
+    /// Asserts two quaternions are the same *rotation*, tolerating the double cover:
+    /// q and -q rotate identically, and a component-wise comparison that forgets this
+    /// is how a passing test ends up asserting nothing.
+    private func assertSameRotation(_ got: Quaternion, _ want: Quaternion,
+                                    accuracy: Float = 1e-5,
+                                    _ message: String = "",
+                                    file: StaticString = #filePath, line: UInt = #line) {
+        let dot = got.w * want.w + got.x * want.x + got.y * want.y + got.z * want.z
+        XCTAssertEqual(abs(dot), 1, accuracy: accuracy, message, file: file, line: line)
+    }
+
+    /// The delay is the point: at `tNext` the render is still at the OLDER sample, and
+    /// it arrives at the newer one a full interval later. Interpolating towards `now`
+    /// instead would sit at `qNext` in all three of these checks.
+    func testInterpolatorRendersOneReportIntervalBehindTheNewestSample() {
+        let a = quaternionFromAxisAngle(0, 0, 0)
+        let b = quaternionFromAxisAngle(0, 0, .pi / 2)
+        let sample = OrientationSample(qPrev: a, qNext: b, tPrev: 1.00, tNext: 1.02)
+
+        assertSameRotation(interpolatedOrientation(sample, 1.02), a,
+                           "at tNext the render must still be at qPrev")
+        assertSameRotation(interpolatedOrientation(sample, 1.03), slerp(a, b, 0.5),
+                           "halfway through the following interval, halfway between")
+        assertSameRotation(interpolatedOrientation(sample, 1.04), b,
+                           "one interval after tNext the render reaches qNext")
+    }
+
+    /// THE no-extrapolation test. `now` sits three intervals past `tPrev`, so an
+    /// unclamped alpha of 2 would yaw 180 degrees — a rotation distinct from both
+    /// endpoints, and distinct from their negations, so the double cover cannot hide
+    /// a missing clamp the way a 450-degree sweep would.
+    func testInterpolatorHoldsTheNewestSampleRatherThanExtrapolating() {
+        let a = quaternionFromAxisAngle(0, 0, 0)
+        let b = quaternionFromAxisAngle(0, 0, .pi / 2)
+        let sample = OrientationSample(qPrev: a, qNext: b, tPrev: 1.00, tNext: 1.02)
+
+        let held = interpolatedOrientation(sample, 1.06)
+        assertSameRotation(held, b, "past the newest sample the orientation holds")
+        let extrapolated = slerp(a, b, 2)
+        let dotWithExtrapolated: Float = held.w * extrapolated.w + held.x * extrapolated.x
+            + held.y * extrapolated.y + held.z * extrapolated.z
+        XCTAssertLessThan(abs(dotWithExtrapolated), 0.9,
+                          "and it must NOT be the 180 degree extrapolation")
+    }
+
+    /// tPrev == tNext on every keyboard publish and on the first report after a
+    /// connect. Without the 1e-6 guard this is 0/0 — NaN, which poisons every sample
+    /// downstream. Calling the pure function lets `now` equal both stamps exactly,
+    /// which is the only way to reach that division.
+    func testInterpolatorAtAZeroLengthIntervalDoesNotDivideByZero() {
+        let a = quaternionFromAxisAngle(0, 0, 0)
+        let b = quaternionFromAxisAngle(0, 0, .pi / 2)
+        let sample = OrientationSample(qPrev: a, qNext: b, tPrev: 1.00, tNext: 1.00)
+
+        let q = interpolatedOrientation(sample, 1.00)
+        XCTAssertFalse(q.w.isNaN || q.x.isNaN || q.y.isNaN || q.z.isNaN,
+                       "a zero-length interval must not divide by zero")
+        assertSameRotation(q, a, "and with no interval to sweep, it holds qPrev")
+    }
+
+    /// Proves the render path is actually wired to the interpolator, not just that the
+    /// interpolator works. Publishes a 180 degree pair positioned so alpha lands at
+    /// 0.5, and compares against a render of the halfway orientation itself.
+    func testTheRenderPathUsesTheInterpolatedOrientation() throws {
         let table = try makeDirectionalTable()
         let handoff = makeOrientationHandoff()
         defer { destroyOrientationHandoff(handoff) }
@@ -327,64 +393,22 @@ final class BinauralFIRTests: XCTestCase {
                                       sourceAzimuthsDeg: [0, 0], maxFrames: 4)
         defer { destroyBinauralState(state) }
 
-        // Publish a pair spanning a 180 degree yaw, timestamped so that "now" sits
-        // in the middle of the interval. The rendered direction must therefore be
-        // the halfway orientation, not either endpoint.
+        // tPrev = now - 0.03, span = 0.02, so raw = 1.5 - 1 = 0.5 at this instant.
         let now = handoffSeconds(handoff)
-        publishOrientationPair(handoff,
-                               quaternionFromAxisAngle(0, 0, 0), now - 0.02,
-                               quaternionFromAxisAngle(0, 0, .pi), now + 0.02)
+        let a = quaternionFromAxisAngle(0, 0, 0)
+        let b = quaternionFromAxisAngle(0, 0, .pi)
+        publishOrientationPair(handoff, a, now - 0.03, b, now - 0.01)
         let interpolated = renderSteadyState(state)
 
-        publishOrientationPair(handoff,
-                               quaternionFromAxisAngle(0, 0, .pi / 2), now,
-                               quaternionFromAxisAngle(0, 0, .pi / 2), now)
+        let halfwayQ = slerp(a, b, 0.5)
+        publishOrientationPair(handoff, halfwayQ, now, halfwayQ, now)
         let halfway = renderSteadyState(state)
 
-        XCTAssertEqual(interpolated, halfway, accuracy: 0.35,
-                       "mid-interval render must match the halfway orientation")
-    }
-
-    func testOrientationClampsAtTheNewestSampleRatherThanExtrapolating() throws {
-        let table = try makeDirectionalTable()
-        let handoff = makeOrientationHandoff()
-        defer { destroyOrientationHandoff(handoff) }
-        let state = makeBinauralState(table: table, handoff: handoff,
-                                      sourceAzimuthsDeg: [0, 0], maxFrames: 4)
-        defer { destroyBinauralState(state) }
-
-        // An interval that ended well in the past. Extrapolation would keep
-        // rotating; the design forbids it, so the result must equal the endpoint.
-        let now = handoffSeconds(handoff)
-        publishOrientationPair(handoff,
-                               quaternionFromAxisAngle(0, 0, 0), now - 5.0,
-                               quaternionFromAxisAngle(0, 0, .pi / 2), now - 4.0)
-        let clamped = renderSteadyState(state)
-
-        publishOrientationPair(handoff,
-                               quaternionFromAxisAngle(0, 0, .pi / 2), now,
-                               quaternionFromAxisAngle(0, 0, .pi / 2), now)
-        let endpoint = renderSteadyState(state)
-
-        XCTAssertEqual(clamped, endpoint, accuracy: 1e-4,
-                       "past t_next the orientation must hold, never extrapolate")
-    }
-
-    func testZeroLengthIntervalDoesNotProduceNaN() throws {
-        // tPrev == tNext happens on every keyboard publish and on the first sensor
-        // report. A naive division here poisons every sample downstream.
-        let table = try makeDirectionalTable()
-        let handoff = makeOrientationHandoff()
-        defer { destroyOrientationHandoff(handoff) }
-        let state = makeBinauralState(table: table, handoff: handoff,
-                                      sourceAzimuthsDeg: [0, 0], maxFrames: 4)
-        defer { destroyBinauralState(state) }
-
-        let now = handoffSeconds(handoff)
-        let q = quaternionFromAxisAngle(0, 0, .pi / 3)
-        publishOrientationPair(handoff, q, now, q, now)
-
-        let value = renderSteadyState(state)
-        XCTAssertFalse(value.isNaN, "a zero-length interval must not divide by zero")
+        // The tolerance absorbs wall time elapsing between the publish and the render:
+        // this table's gain moves one unit per 90 degrees, and alpha drifts 0.05 per
+        // millisecond of it, so 0.15 covers ~3 ms while still failing the 1.0-unit gap
+        // that no interpolation at all would produce.
+        XCTAssertEqual(interpolated, halfway, accuracy: 0.15,
+                       "the render must use the interpolated orientation")
     }
 }
