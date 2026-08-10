@@ -308,6 +308,12 @@ func runRender(_ arguments: [String]) {
 
     let keyboard = KeyboardTracker(handoff: handoff, probeDelayMilliseconds: probeMilliseconds)
     var calibrationRun: CalibrationRun?
+    var lastTrackerState = tracker.state
+    var announcedNoSensor = false
+    // Matching is asynchronous; a couple of seconds is long enough that a present
+    // tracker has always arrived, and short enough to be an answer rather than a
+    // silence the user has to interpret.
+    let noSensorDeadline = Date().addingTimeInterval(2)
     var running = true
 
     func applySources() {
@@ -431,6 +437,25 @@ func runRender(_ arguments: [String]) {
         // thread writes and this loop reads.
         for message in messages.drain() {
             print("\r\u{1B}[K\(message)")
+        }
+
+        // Design spec §5.4's two "where did the sensor go" messages. They belong
+        // here rather than in the tracker because only this loop can compare the HID
+        // state against whether the audio device is still present — which is exactly
+        // what separates another device taking the sensor over multipoint from the
+        // buds being switched off. Multipoint suppresses the HID node while audio
+        // keeps working, and it is the first thing to suspect when tracking never
+        // starts.
+        let trackerState = tracker.state
+        if trackerState != lastTrackerState {
+            if trackerState == .removed, DeviceDiscovery.deviceExists(output.id) {
+                print("\r\u{1B}[Ksensor lost: another device may have taken the buds")
+            }
+            lastTrackerState = trackerState
+        }
+        if !announcedNoSensor, trackerState == .searching, Date() >= noSensorDeadline {
+            announcedNoSensor = true
+            print("\r\u{1B}[Kno head tracker — is another device connected to the buds?")
         }
 
         let stats = engine.stats
