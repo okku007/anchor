@@ -304,6 +304,7 @@ func runRender(_ arguments: [String]) {
       d                  toggle the +\(probeMilliseconds) ms tracking-lag probe
       k                  switch source (sensor <-> keyboard)
       c                  calibrate the yaw axis (8 s of turning)
+      b                  reconnect the buds (when the sensor will not come back)
       q                  quit
 
     """)
@@ -322,6 +323,10 @@ func runRender(_ arguments: [String]) {
     var bypassBeforeLoss = bypassOn
     var nextReacquire = Date.distantPast
     var lastReacquireError: String?
+    // Non-nil while a `b` link cycle is in flight. The verdict is read on this thread
+    // once the deadline passes, so no tracker or engine state is read off-thread.
+    var reconnectDeadline: Date?
+    var sensorBeforeReconnect = false
 
     func applySources() {
         if monoMode {
@@ -400,6 +405,25 @@ func runRender(_ arguments: [String]) {
                     tracker.correction = .identity
                     calibrationRun = CalibrationRun(seconds: 8)
                     print("\ncalibrating: turn your head left and right for 8 seconds")
+                }
+            case UInt8(ascii: "b"):
+                // BUILD_SPEC §5.5 as amended: the buds sometimes reconnect without
+                // advertising the head-tracker node, and nothing on this side can
+                // make them. Cycling the link is the one lever we have.
+                //
+                // On its own thread, because the cycle blocks for several seconds and
+                // this loop is what performs audio recovery and draws the status
+                // line. Blocking here would freeze both for exactly the window in
+                // which the audio device disappears and comes back.
+                if reconnectDeadline != nil {
+                    print("\r\u{1B}[Kreconnect already in progress")
+                } else if let address = bluetoothAddress(fromDeviceUID: output.uid) {
+                    sensorBeforeReconnect = tracker.isConnected
+                    reconnectDeadline = Date().addingTimeInterval(15)
+                    print("\r\u{1B}[Kreconnecting the buds — audio will stop for a few seconds")
+                    Thread.detachNewThread { cycleBluetoothLink(address: address) }
+                } else {
+                    print("\r\u{1B}[K\(output.name) has no Bluetooth address — cannot reconnect")
                 }
             case UInt8(ascii: "q"): running = false
             default: break
@@ -505,6 +529,19 @@ func runRender(_ arguments: [String]) {
         // the system on each call. The engine already tracks exactly this, kept
         // current by the device listener and by `reacquireOutput()` above.
         let trackerState = tracker.state
+
+        // The `b` verdict. Deliberately reported from the observed state afterwards
+        // rather than from whether the IOBluetooth calls returned success: the link
+        // coming back and the head tracker coming back are different questions, and
+        // only the second one is why anyone pressed the key.
+        if let deadline = reconnectDeadline, Date() >= deadline {
+            reconnectDeadline = nil
+            let outcome = reconnectOutcome(sensorBefore: sensorBeforeReconnect,
+                                           sensorAfter: tracker.isConnected,
+                                           audioAfter: engine.isRunning)
+            print("\r\u{1B}[K\(outcome.message)")
+        }
+
         if let message = absence.update(state: trackerState,
                                         audioAlive: engine.isRunning,
                                         at: Date().timeIntervalSince(startedAt)) {
