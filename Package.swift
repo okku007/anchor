@@ -15,12 +15,16 @@ let package = Package(
             resources: [.copy("Resources")]
         ),
         .target(
+            name: "XM5Tracking",
+            dependencies: ["XM5Render", "RTPrimitives"]
+        ),
+        .target(
             name: "XM5Latency",
             dependencies: ["RTPrimitives", "XM5Render"]
         ),
         .executableTarget(
             name: "xm5-latency",
-            dependencies: ["XM5Latency", "XM5Render", "RTPrimitives"]
+            dependencies: ["XM5Latency", "XM5Render", "XM5Tracking", "RTPrimitives"]
         ),
         .testTarget(
             name: "XM5LatencyTests",
@@ -29,6 +33,10 @@ let package = Package(
         .testTarget(
             name: "XM5RenderTests",
             dependencies: ["XM5Render", "RTPrimitives"]
+        ),
+        .testTarget(
+            name: "XM5TrackingTests",
+            dependencies: ["XM5Tracking", "XM5Render", "RTPrimitives"]
         ),
     ]
 )
