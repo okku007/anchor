@@ -30,6 +30,23 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><${UI_ELEMENT}/>
+
+    <!-- TCC judges the bundle, not the code. The CLI has always inherited the
+         terminal's grants, which is why every hardware pass through Stage 2 passed
+         while a bundle without these keys was broken in two different ways. -->
+
+    <!-- Reading BlackHole is microphone access as far as TCC is concerned. Without
+         this key the capture is never authorised and the HAL hands the engine silent
+         buffers: head tracking looks alive and there is no sound. -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Spatial audio reads the sound your Mac is already playing from the BlackHole virtual device so it can render it around your head. Your earbuds' own microphone is never opened.</string>
+
+    <!-- requestReconnect() reaches IOBluetooth to cycle the earbuds' link when the
+         head-tracking sensor stops reporting. Without this key TCC does not refuse the
+         call - it kills the process, which also skips RenderSession.stop() and leaves
+         the system output stranded on BlackHole. -->
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Reconnecting your earbuds cycles their Bluetooth link, which is what brings the head-tracking sensor back when it stops reporting.</string>
 </dict>
 </plist>
 PLIST
