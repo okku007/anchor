@@ -47,3 +47,16 @@ its digest. The changes are:
 
 No claim is made that the converted table preserves the measurement accuracy of
 the original database.
+
+## JetBrains Mono
+
+`Sources/XM5App/Resources/Fonts/JetBrainsMono-{Regular,Medium,SemiBold,Bold}.ttf` are
+JetBrains Mono, used for the app's numeric readouts and panel labels.
+
+| | |
+|---|---|
+| Upstream | https://github.com/JetBrains/JetBrainsMono |
+| Licence | SIL Open Font License 1.1 |
+| Licence text | `Sources/XM5App/Resources/Fonts/OFL.txt`, shipped inside the app bundle |
+
+Four faces of the family are bundled rather than all 32; the rest are not used.

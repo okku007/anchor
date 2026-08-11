@@ -312,6 +312,17 @@ public final class RenderSession {
         return current == blackHoleUID || current.localizedCaseInsensitiveContains("blackhole")
     }
 
+    /// Output-capable devices, by UID. Read fresh at each call because the whole point
+    /// is that the set changes underneath us.
+    private func availableOutputUIDs() -> [String] {
+        DeviceDiscovery.all().filter { $0.outputChannels > 0 }.map(\.uid)
+    }
+
+    /// For the announcement only. Falls back to the UID, which is ugly but true.
+    private func nameOfOutput(uid: String) -> String {
+        DeviceDiscovery.all().first(where: { $0.uid == uid })?.name ?? uid
+    }
+
     /// Call once before `start()`. If a previous run died without restoring the system
     /// output, the user is sitting in silence with BlackHole selected and nothing on
     /// screen explaining it. Repair that before taking anything over again.
@@ -322,14 +333,26 @@ public final class RenderSession {
         case .nothingToDo:
             break
         case .restore(let uid):
-            if SystemOutput.set(uid: uid) {
-                say("restored the system output a previous run left on BlackHole")
+            // The same fallback as `stop()`, for the same reason: the remembered
+            // device is usually the earbuds, and a previous run that died while they
+            // were connected leaves this launch trying to restore something that is
+            // no longer here. Leaving the user on BlackHole is silence they did not
+            // ask for and cannot explain.
+            if let target = restoreTarget(markedUID: uid,
+                                          availableOutputUIDs: availableOutputUIDs(),
+                                          blackHoleUID: blackHoleUID),
+               SystemOutput.set(uid: target) {
+                if target == uid {
+                    say("restored the system output a previous run left on BlackHole")
+                } else {
+                    say("a previous run left the output on BlackHole and the device it "
+                        + "came from is gone, so it went to \(nameOfOutput(uid: target))")
+                }
                 markerStore.clear()
             }
-            // A failed restore keeps the marker. The remembered device is simply not
-            // here yet — the buds are off, the dock is unplugged — and a later launch
-            // can still put it back. Clearing now would leave the user on BlackHole
-            // with nothing left that knows where they came from.
+            // Nothing settable at all keeps the marker: with no audible device on the
+            // machine there is nowhere to go, and a later launch can still put the
+            // remembered one back.
         case .clearStaleMarker:
             markerStore.clear()
         }
@@ -384,7 +407,16 @@ public final class RenderSession {
         // The marker survives a failed restore, for the same reason as in
         // `repairRoutingIfNeeded`: the device being absent now does not mean it will
         // be absent at the next launch.
-        if let marker = markerStore.load(), SystemOutput.set(uid: marker.previousDeviceUID) {
+        if let marker = markerStore.load(),
+           let target = restoreTarget(markedUID: marker.previousDeviceUID,
+                                      availableOutputUIDs: availableOutputUIDs(),
+                                      blackHoleUID: blackHoleUID),
+           SystemOutput.set(uid: target) {
+            if target != marker.previousDeviceUID {
+                say("the device you were on is gone, so the output went to \(nameOfOutput(uid: target))")
+            }
+            // Cleared even when we fell back, because this was a clean exit: leaving
+            // the marker would make the next launch treat it as a crash to repair.
             markerStore.clear()
         }
     }

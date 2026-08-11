@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/banner.png" alt="xm5-head-tracking" width="640">
+</p>
+
 # xm5-head-tracking-macos
 
 Head-tracked spatial audio on macOS for the Sony WF-1000XM5, using the earbuds'
@@ -10,9 +14,8 @@ you turn your head. The result is audio that stays anchored to your laptop
 rather than to your skull.
 
 **Status: in development, not yet a product.** The audio engine, the binaural
-renderer, and head tracking all work and are verified on hardware. There is no
-app yet — today it is a command-line tool. A menu-bar and standalone UI is the
-next stage.
+renderer, head tracking and the menu-bar app all work and are verified on
+hardware. The command-line tool remains, as the verification harness.
 
 ## Requirements
 
@@ -21,7 +24,33 @@ next stage.
 - [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole) — the virtual
   device system audio is routed through
 
-## Building
+## Install
+
+```bash
+git clone https://github.com/okku007/xm5-head-tracking-macos.git
+cd xm5-head-tracking-macos
+./scripts/setup.sh
+```
+
+Needs Xcode command line tools and [BlackHole 2ch](https://existential.audio/blackhole/);
+the script checks for both and tells you what is missing. It builds from source and
+installs to `/Applications`, so nothing is ever quarantined and no Gatekeeper warning
+appears.
+
+## The app
+
+A switch in the menu bar turns spatial audio on. It takes over your system output while
+it runs and gives it back when you turn it off, quit, or unplug — including after a
+force-quit, which the next launch notices and repairs.
+
+The icon says what is happening, and the popover says it in words: tracking and its
+rate, buds not being worn, head tracker disconnected, or looking for it. Press ⌥⌘R
+anywhere to recentre. Open the window for calibration, live yaw/pitch/roll, the
+real-time safety figures, and the log.
+
+It renders through the SADIE II D1 measurements at 44.1 kHz, the same as the CLI.
+
+## The command line
 
 ```bash
 swift build -c release
