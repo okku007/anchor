@@ -32,7 +32,8 @@ let package = Package(
         ),
         .executableTarget(
             name: "XM5App",
-            dependencies: ["XM5Session", "XM5Latency", "XM5Render", "XM5Tracking"]
+            dependencies: ["XM5Session", "XM5Latency", "XM5Render", "XM5Tracking"],
+            resources: [.copy("Resources")]
         ),
         .testTarget(
             name: "XM5LatencyTests",
