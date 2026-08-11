@@ -1,0 +1,9 @@
+# Dev-time only. The converter never ships and never runs at runtime, so these
+# do not count against the package's no-external-dependencies rule.
+#
+# Pinned for Python 3.14, the only interpreter on the development machine.
+# The plan's original pins (numpy 2.1.3 / scipy 1.14.1 / h5py 3.12.1) predate
+# 3.14 and have no cp314 wheels.
+numpy==2.5.2
+scipy==1.18.0
+h5py==3.16.0

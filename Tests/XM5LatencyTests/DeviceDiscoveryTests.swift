@@ -109,4 +109,20 @@ final class DeviceDiscoveryTests: XCTestCase {
         // any property was unreadable.
         XCTAssertEqual(device(rate: 48000).unreadableProperties, [])
     }
+
+    // MARK: - deviceExists
+
+    func testDeviceExistsIsFalseForAnInventedID() {
+        // 0 is kAudioObjectUnknown; no real device ever carries it.
+        XCTAssertFalse(DeviceDiscovery.deviceExists(AudioObjectID(0)))
+        XCTAssertFalse(DeviceDiscovery.deviceExists(AudioObjectID(0xFFFF_FFF0)))
+    }
+
+    func testDeviceExistsIsTrueForEveryEnumeratedDevice() {
+        // Whatever this machine has, the enumerator and the existence check must
+        // agree — otherwise recovery either never fires or fires constantly.
+        for device in DeviceDiscovery.all() {
+            XCTAssertTrue(DeviceDiscovery.deviceExists(device.id), "\(device.name)")
+        }
+    }
 }

@@ -2,6 +2,7 @@ import CoreAudio
 import Darwin
 import Foundation
 import RTPrimitives
+import XM5Render
 
 /// State reachable from an audio thread.
 ///
@@ -17,6 +18,31 @@ public struct PassthroughState {
     public let procCalls: OpaquePointer
     public let framesIn: OpaquePointer
     public let framesOut: OpaquePointer
+    /// Non-nil turns the output IOProc into a binaural renderer. Nil is plain
+    /// passthrough, which is what every Stage 0 command still wants.
+    ///
+    /// A raw pointer, not a reference: `PassthroughState` is POD and reachable
+    /// from an IOProc, so it must stay free of anything ARC can act on. The
+    /// owner of the `BinauralState` guarantees it outlives the engine.
+    public let render: UnsafeMutablePointer<BinauralState>?
+
+    public init(ring: RingBuffer,
+                channels: Int,
+                procTicksTotal: OpaquePointer,
+                procTicksMax: OpaquePointer,
+                procCalls: OpaquePointer,
+                framesIn: OpaquePointer,
+                framesOut: OpaquePointer,
+                render: UnsafeMutablePointer<BinauralState>? = nil) {
+        self.ring = ring
+        self.channels = channels
+        self.procTicksTotal = procTicksTotal
+        self.procTicksMax = procTicksMax
+        self.procCalls = procCalls
+        self.framesIn = framesIn
+        self.framesOut = framesOut
+        self.render = render
+    }
 }
 
 public enum EngineError: Error, CustomStringConvertible {
@@ -159,7 +185,21 @@ let passthroughOutputProc: AudioDeviceIOProc = {
 
     if channels == state.pointee.channels {
         let frames = Int(list.mBuffers.mDataByteSize) / (channels * MemoryLayout<Float>.size)
-        ringRead(state.pointee.ring, destination, frames)
+        // The `channels == 2` guard is not redundant with the outer check: the
+        // renderer's de-interleave and interleave steps hardcode a stride of 2,
+        // so a device that somehow presents a matching non-stereo layout must
+        // fall back to passthrough rather than write past the end of a buffer.
+        if channels == 2, let render = state.pointee.render {
+            // Drain the ring into the renderer's own scratch, then render into
+            // the hardware buffer. Two steps rather than in-place because the
+            // FIR needs the whole input block before it can produce any output
+            // sample.
+            let scratch = binauralInputScratch(render)
+            ringRead(state.pointee.ring, scratch, frames)
+            renderBinaural(render, scratch, destination, frames)
+        } else {
+            ringRead(state.pointee.ring, destination, frames)
+        }
         rt_atomic_add_relaxed(state.pointee.framesOut, UInt64(frames))
     } else {
         // Never emit garbage into someone's ears on a channel-layout surprise.
@@ -205,11 +245,34 @@ func waitForSampleRateConvergence(_ id: AudioObjectID,
 public final class PassthroughEngine {
 
     private let input: AudioDeviceInfo
-    private let output: AudioDeviceInfo
+    private let outputLock = NSLock()
+    private var outputStorage: AudioDeviceInfo
+    /// The output device the IOProc is currently bound to.
+    ///
+    /// Lock-guarded, and a `var`, because a Bluetooth reconnect replaces the
+    /// device's `AudioObjectID`: the HAL's device-list listener reads this on
+    /// `deviceWatchQueue` while the control thread rewrites it in
+    /// `reacquireOutput()`. Never reachable from an IOProc — the audio threads
+    /// see `statePointer` and nothing else.
+    private var output: AudioDeviceInfo {
+        get { outputLock.withLock { outputStorage } }
+        set { outputLock.withLock { outputStorage = newValue } }
+    }
+    /// The device IDs the render loop should check for liveness. Reading
+    /// `output.id` directly from outside would capture an ID that a reconnect
+    /// can invalidate at any moment.
+    public var outputDeviceID: AudioObjectID { output.id }
+    public var outputDeviceName: String { output.name }
+
+    private let sampleRate: Double
+    private let bufferFrames: UInt32
     private let statePointer: UnsafeMutablePointer<PassthroughState>
     private var inputProcID: AudioDeviceIOProcID?
     private var outputProcID: AudioDeviceIOProcID?
     private var running = false
+    /// False while the output device is missing and IO is torn down. The render
+    /// loop retries `reacquireOutput()` on this.
+    public var isRunning: Bool { running }
     /// Set once by `installSafetyTrap()`. The real-time safety trap is a
     /// single process-wide global (one `malloc_logger`), so `stop()` and
     /// `start()` below consult this rather than touching it unconditionally
@@ -219,11 +282,49 @@ public final class PassthroughEngine {
     /// the first `stop()`.
     private var trapArmed = false
 
+    /// The violation count when IO last went up or came down.
+    ///
+    /// Violations accrued between a `stop()` and the `start()` that follows it belong
+    /// to CoreAudio tearing down a dead device's IOProc thread, not to the render
+    /// core. Snapshotting at BOTH edges keeps the measured window to "IO was
+    /// continuously running", which is the only window Stage 0 §2.3 is about. See
+    /// `rtReport`.
+    private var violationsAtWindowStart: UInt32 = 0
+    /// How many times the output device was rebuilt onto a new ID. Reported so a
+    /// non-zero total has a visible explanation.
+    public private(set) var outputRestarts = 0
+
+    /// Violations accrued since IO last came up, i.e. excluding teardown windows.
+    public var violationsWhileRendering: UInt32 {
+        let now = rt_trap_violation_count()
+        return now >= violationsAtWindowStart ? now - violationsAtWindowStart : 0
+    }
+
+    /// Called on `deviceWatchQueue` whenever the HAL's device list stops agreeing
+    /// with the output device this engine holds — either it vanished or it came
+    /// back under a new ID. `.present` is never reported; it is the quiet case.
+    ///
+    /// It carries the change rather than only announcing loss because the loss and
+    /// the return are the same event seen twice, and only the return can restore
+    /// audio. The callback must not rebind anything itself: IO lifecycle belongs to
+    /// the control thread, which is the only thread that also owns the bypass state
+    /// and the terminal.
+    ///
+    /// `@Sendable` and not on the main queue on purpose: `render`'s loop owns the
+    /// main thread in a `usleep` cycle and never returns to the run loop, so a block
+    /// dispatched to `DispatchQueue.main` would sit in the queue forever and the
+    /// recovery would never fire.
+    public var onOutputDeviceChanged: (@Sendable (OutputDeviceChange) -> Void)?
+
+    private let deviceWatchQueue = DispatchQueue(label: "xm5.device-watch")
+    private var deviceListListener: AudioObjectPropertyListenerBlock?
+
     public init(input: AudioDeviceInfo,
                 output: AudioDeviceInfo,
                 bufferFrames: UInt32,
                 sampleRate: Double = 44100,
-                ringCapacityFrames: Int = 16384) throws {
+                ringCapacityFrames: Int = 16384,
+                render: UnsafeMutablePointer<BinauralState>? = nil) throws {
         guard input.inputChannels == 2 else {
             throw EngineError.unsupportedChannelCount(input.name, input.inputChannels)
         }
@@ -236,29 +337,14 @@ public final class PassthroughEngine {
         }
 
         self.input = input
-        self.output = output
+        self.outputStorage = output
+        self.sampleRate = sampleRate
+        self.bufferFrames = bufferFrames
 
-        DeviceDiscovery.setNominalSampleRate(input.id, sampleRate)
-        DeviceDiscovery.setNominalSampleRate(output.id, sampleRate)
-
-        // Sample-rate changes are asynchronous — read back and confirm the
-        // rate actually took before doing anything else, rather than trusting
-        // the HAL's "accepted" response. See EngineError.sampleRateDidNotConverge.
-        let observedInputRate = waitForSampleRateConvergence(
-            input.id, scope: kAudioObjectPropertyScopeInput, expected: sampleRate)
-        guard observedInputRate == sampleRate else {
-            throw EngineError.sampleRateDidNotConverge(
-                input.name, requested: sampleRate, observed: observedInputRate)
-        }
-        let observedOutputRate = waitForSampleRateConvergence(
-            output.id, scope: kAudioObjectPropertyScopeOutput, expected: sampleRate)
-        guard observedOutputRate == sampleRate else {
-            throw EngineError.sampleRateDidNotConverge(
-                output.name, requested: sampleRate, observed: observedOutputRate)
-        }
-
-        DeviceDiscovery.setBufferFrameSize(input.id, bufferFrames)
-        DeviceDiscovery.setBufferFrameSize(output.id, bufferFrames)
+        try PassthroughEngine.configure(input, scope: kAudioObjectPropertyScopeInput,
+                                        sampleRate: sampleRate, bufferFrames: bufferFrames)
+        try PassthroughEngine.configure(output, scope: kAudioObjectPropertyScopeOutput,
+                                        sampleRate: sampleRate, bufferFrames: bufferFrames)
 
         let state = PassthroughState(
             ring: makeRingBuffer(capacityFrames: ringCapacityFrames, channels: 2),
@@ -267,13 +353,139 @@ public final class PassthroughEngine {
             procTicksMax: rt_atomic_alloc(0),
             procCalls: rt_atomic_alloc(0),
             framesIn: rt_atomic_alloc(0),
-            framesOut: rt_atomic_alloc(0)
+            framesOut: rt_atomic_alloc(0),
+            render: render
         )
         statePointer = UnsafeMutablePointer<PassthroughState>.allocate(capacity: 1)
         statePointer.initialize(to: state)
     }
 
+    /// Puts one device into the rate and buffer size this engine runs at.
+    ///
+    /// Split out of `init` because a reconnected output device arrives with
+    /// whatever rate and buffer size the HAL last gave it, and needs exactly the
+    /// same treatment before IO can start on it again — see `reacquireOutput()`.
+    /// Static so `init` can call it before the instance is fully formed.
+    private static func configure(_ device: AudioDeviceInfo,
+                                  scope: AudioObjectPropertyScope,
+                                  sampleRate: Double,
+                                  bufferFrames: UInt32) throws {
+        DeviceDiscovery.setNominalSampleRate(device.id, sampleRate)
+
+        // Sample-rate changes are asynchronous — read back and confirm the
+        // rate actually took before doing anything else, rather than trusting
+        // the HAL's "accepted" response. See EngineError.sampleRateDidNotConverge.
+        let observed = waitForSampleRateConvergence(device.id, scope: scope,
+                                                    expected: sampleRate)
+        guard observed == sampleRate else {
+            throw EngineError.sampleRateDidNotConverge(
+                device.name, requested: sampleRate, observed: observed)
+        }
+
+        DeviceDiscovery.setBufferFrameSize(device.id, bufferFrames)
+    }
+
+    /// Re-resolves the output device by UID and rebinds IO onto it.
+    ///
+    /// This is the whole recovery from a Bluetooth disconnect. The IOProcs are
+    /// bound to an `AudioObjectID`, the reconnect mints a new one, and nothing in
+    /// CoreAudio reports an error when a proc's device stops existing — it simply
+    /// never calls the proc again. Only re-resolving by UID and creating fresh
+    /// procs brings audio back, which is why dropping to bypass on loss was never
+    /// a recovery: it changed what the output proc computed while the proc itself
+    /// was already dead.
+    ///
+    /// Returns false when the device is still absent, so the caller can keep
+    /// retrying without treating "not back yet" as an error. Throws only when the
+    /// device IS back but is unusable — HFP, wrong channel count, a rate that will
+    /// not converge — because those are conditions the user has to be told about
+    /// and can act on.
+    ///
+    /// Control thread only: it takes IO down and puts it back up, and `stop()`
+    /// and `start()` have no synchronisation of their own.
+    @discardableResult
+    public func reacquireOutput() throws -> Bool {
+        let current = output
+        switch outputDeviceChange(currentID: current.id, uid: current.uid,
+                                  in: DeviceDiscovery.all()) {
+        case .gone:
+            return false
+
+        case .present:
+            // Still under the ID we hold. Either nothing happened, or it left and
+            // returned between two polls; in the latter case the procs are dead
+            // even though the ID matches, so restart if IO is down.
+            if !running {
+                try PassthroughEngine.configure(current, scope: kAudioObjectPropertyScopeOutput,
+                                                sampleRate: sampleRate, bufferFrames: bufferFrames)
+                try start()
+            }
+            return true
+
+        case .movedTo(let newID):
+            guard let described = DeviceDiscovery.describe(
+                id: newID, scope: kAudioObjectPropertyScopeOutput) else { return false }
+            guard described.outputChannels == 2 else {
+                throw EngineError.unsupportedChannelCount(described.name,
+                                                          described.outputChannels)
+            }
+            // Buds very often come back on HFP rather than A2DP. Starting IO
+            // anyway would hand back audio that sounds like a phone call and
+            // silently invalidate every measurement after it.
+            let hfpStatus = checkHFP(described)
+            guard hfpStatus == .ok else {
+                throw EngineError.hfpDetected(described.name, hfpStatus)
+            }
+
+            stop()
+            try PassthroughEngine.configure(described, scope: kAudioObjectPropertyScopeOutput,
+                                            sampleRate: sampleRate, bufferFrames: bufferFrames)
+            output = described
+            try start()
+            outputRestarts += 1
+            return true
+        }
+    }
+
+    /// Registers for HAL device-list changes so a disappearing output device is
+    /// noticed rather than assumed away (BUILD_SPEC §5.5 item 4), and so its
+    /// return under a new ID is noticed too.
+    ///
+    /// Main thread only. The block runs on `deviceWatchQueue`, never on an IOProc.
+    public func watchForDeviceLoss() {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            // Read through `output` rather than capturing the ID once: the whole
+            // point is that the ID changes underneath this listener.
+            let current = self.output
+            let change = outputDeviceChange(currentID: current.id, uid: current.uid,
+                                            in: DeviceDiscovery.all())
+            guard change != .present else { return }
+            self.onOutputDeviceChanged?(change)
+        }
+        deviceListListener = listener
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                            &address, deviceWatchQueue, listener)
+    }
+
+    private func stopWatchingForDeviceLoss() {
+        guard let listener = deviceListListener else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                               &address, deviceWatchQueue, listener)
+        deviceListListener = nil
+    }
+
     deinit {
+        stopWatchingForDeviceLoss()
         stop()
         destroyRingBuffer(statePointer.pointee.ring)
         rt_atomic_free(statePointer.pointee.procTicksTotal)
@@ -342,6 +554,9 @@ public final class PassthroughEngine {
             throw EngineError.coreAudio("AudioDeviceStart(input)", status)
         }
         running = true
+        // IO is up: the rendering window starts here, after every allocation the
+        // restart itself caused.
+        violationsAtWindowStart = rt_trap_violation_count()
     }
 
     /// Stops and destroys whatever IOProcs currently exist, regardless of
@@ -351,6 +566,9 @@ public final class PassthroughEngine {
     /// is ever set `true`) as well as from `deinit`. Idempotent: once both IDs
     /// are nil, repeat calls no-op.
     public func stop() {
+        // Before anything is torn down: everything after this point is teardown, and
+        // must not be attributed to rendering.
+        violationsAtWindowStart = rt_trap_violation_count()
         if trapArmed { rt_trap_uninstall() }
         if let inputProcID {
             AudioDeviceStop(input.id, inputProcID)

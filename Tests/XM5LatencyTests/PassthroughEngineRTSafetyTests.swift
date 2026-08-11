@@ -2,6 +2,8 @@ import CoreAudio
 import Darwin
 import RTPrimitives
 import XCTest
+import XM5Render
+@testable import XM5Latency
 
 /// Regression coverage for the fix to `silenceAllBuffers` in
 /// `PassthroughEngine.swift`: it walks an `AudioBufferList`'s flexible-array
@@ -257,6 +259,68 @@ final class PassthroughEngineRTSafetyTests: XCTestCase {
                 XCTAssertEqual(Array(UnsafeBufferPointer(start: data, count: frameCount)),
                                [Float](repeating: 0, count: frameCount),
                                "buffer \(i) should have been zeroed")
+            }
+        }
+    }
+
+    func testRenderingOutputProcDoesNotAllocate() throws {
+        // Deliberately exercises the wired path rather than renderBinaural alone:
+        // Task 5 proved the render core is clean, this proves the wiring is.
+        let url = try XCTUnwrap(hrirResourceURL(), "run tools/hrir-convert.py first (Task 6)")
+        let table = try HRIRTable(contentsOf: url)
+        let handoff = makeOrientationHandoff()
+        defer { destroyOrientationHandoff(handoff) }
+        let renderState = makeBinauralState(table: table, handoff: handoff,
+                                            sourceAzimuthsDeg: [-30, 30], maxFrames: 512)
+        defer { destroyBinauralState(renderState) }
+
+        let ring = makeRingBuffer(capacityFrames: 16384, channels: 2)
+        defer { destroyRingBuffer(ring) }
+        let filler = [Float](repeating: 0.05, count: 1024)
+        filler.withUnsafeBufferPointer { _ = ringWrite(ring, $0.baseAddress!, 512) }
+
+        var state = PassthroughState(
+            ring: ring, channels: 2,
+            procTicksTotal: rt_atomic_alloc(0), procTicksMax: rt_atomic_alloc(0),
+            procCalls: rt_atomic_alloc(0),
+            framesIn: rt_atomic_alloc(0), framesOut: rt_atomic_alloc(0),
+            render: renderState)
+        defer {
+            rt_atomic_free(state.procTicksTotal); rt_atomic_free(state.procTicksMax)
+            rt_atomic_free(state.procCalls)
+            rt_atomic_free(state.framesIn); rt_atomic_free(state.framesOut)
+        }
+
+        var output = [Float](repeating: 0, count: 512 * 2)
+        output.withUnsafeMutableBufferPointer { buffer in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2,
+                                      mDataByteSize: UInt32(512 * 2 * 4),
+                                      mData: buffer.baseAddress))
+            withUnsafeMutablePointer(to: &state) { statePointer in
+                withUnsafeMutablePointer(to: &list) { listPointer in
+                    var timestamp = AudioTimeStamp()
+                    rt_trap_install()
+                    rt_trap_reset()
+                    var i = 0
+                    while i < 50 {
+                        publishOrientation(handoff,
+                                           quaternionFromAxisAngle(0, 0, Float(i) * 0.02))
+                        filler.withUnsafeBufferPointer { _ = ringWrite(ring, $0.baseAddress!, 512) }
+                        // `inInputData` is non-optional in AudioDeviceIOProc and
+                        // unused by the output proc, so the output list stands in.
+                        _ = passthroughOutputProc(0, &timestamp, listPointer, &timestamp,
+                                                  listPointer, &timestamp, statePointer)
+                        i += 1
+                    }
+                    let violations = rt_trap_violation_count()
+                    let overflowed = rt_trap_overflowed()
+                    rt_trap_uninstall()
+                    XCTAssertFalse(overflowed)
+                    XCTAssertEqual(violations, 0,
+                                   "allocation on the audio thread with rendering wired in")
+                }
             }
         }
     }
