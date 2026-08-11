@@ -34,5 +34,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# SwiftPM puts each target's resources in a sibling .bundle beside the executable, and
+# Bundle.module resolves them through the main bundle's resource path. Copying only the
+# binary produces an app that launches and then cannot find the HRIR table.
+for bundle in "$(dirname "$EXECUTABLE")"/*.bundle; do
+    [ -e "$bundle" ] || continue
+    cp -R "$bundle" "$APP/Contents/Resources/"
+done
+
 codesign --force --sign - "$APP"
 echo "built $APP"
