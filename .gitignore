@@ -6,6 +6,9 @@
 docs/
 BUILD_SPEC.md
 debugging-screenshots/
+# The brand's source material - tokens, type, colour, component drawings. Stage 3's
+# UI is built to it, but what ships is the resulting app, not the design system.
+SlothieSmooth Design System/
 
 # SADIE II source measurements. The converter's INPUT, ~145 MB per subject, and
 # not ours to redistribute. Only the converted table under
