@@ -33,9 +33,19 @@ final class AppModel {
 
     /// Persisted, because a switch you must re-flip after every bud reconnect is one
     /// you stop using. See the 11 Aug design note.
+    ///
+    /// Written through a computed property so the app can put the switch back without
+    /// persisting the refusal or re-entering `tick()`.
     var spatialAudioOn: Bool {
-        didSet {
-            UserDefaults.standard.set(spatialAudioOn, forKey: Self.switchKey)
+        get { desiredOn }
+        set {
+            desiredOn = newValue
+            UserDefaults.standard.set(newValue, forKey: Self.switchKey)
+            // The retry interval throttles the background loop, which would otherwise
+            // enumerate every audio device on the machine twice a second. A person
+            // flipping the switch is not that loop, and waiting up to two seconds to be
+            // told the devices are taken reads as the app ignoring the click.
+            if newValue { lastAttempt = .distantPast }
             // Act now rather than up to a second from now: this is the one piece of
             // state the user changes by hand and expects to hear immediately.
             tick()
@@ -62,6 +72,7 @@ final class AppModel {
     private static let appearanceKey = "appearance"
     private static let logLimit = 200
 
+    private var desiredOn: Bool
     private var session: RenderSession?
     private var timer: Timer?
     private var visibleSurfaces = 0
@@ -72,11 +83,11 @@ final class AppModel {
     private var systemAppearance: NSKeyValueObservation?
 
     init() {
-        spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
+        desiredOn = UserDefaults.standard.bool(forKey: Self.switchKey)
         appearance = Appearance(stored: UserDefaults.standard.string(forKey: Self.appearanceKey))
         if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
             startupProblem = .fault(refusal)
-            spatialAudioOn = false
+            desiredOn = false
         }
         rescheduleTimer()
 
@@ -166,6 +177,11 @@ final class AppModel {
         // front-ends rendering at once. Idempotent, so holding it already costs nothing.
         if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
             startupProblem = .fault(refusal)
+            // Put the switch back. One that reads on while nothing is happening is a
+            // lie, and the refusal is easy to miss if the control still looks engaged.
+            // Not persisted: the user's real preference outlives whatever else happens
+            // to hold the devices right now.
+            desiredOn = false
             return
         }
 
