@@ -32,6 +32,39 @@ public func routingRepair(marker: RoutingMarker?,
                                     : .clearStaleMarker
 }
 
+/// Whether a UID names a BlackHole device.
+///
+/// Matched on the name as well as our own UID for the same reason the session matches
+/// the current output that way: a 16ch variant is just as silent to sit on as the 2ch
+/// one we render through.
+public func isBlackHole(uid: String, ourBlackHoleUID: String) -> Bool {
+    uid == ourBlackHoleUID || uid.localizedCaseInsensitiveContains("blackhole")
+}
+
+/// Which device to hand the system output back to when a session ends.
+///
+/// The remembered device wins whenever it is still here - including when it IS
+/// BlackHole, because a user whose setup routes through BlackHole made that choice and
+/// overriding it would be second-guessing them.
+///
+/// When it is absent, something still has to be chosen, and the old behaviour of
+/// choosing nothing left the system on BlackHole: a null sink, so the user hears
+/// silence with nothing on screen explaining it. On this machine the remembered device
+/// is usually the earbuds, which makes "the remembered device is gone" the ordinary
+/// case rather than a rare one. macOS falls back to the built-in output when Bluetooth
+/// headphones vanish; matching that is both predictable and audible.
+///
+/// The fallback never picks BlackHole. Restoring silence the user asked for is
+/// respecting a choice; choosing silence for them is the bug.
+public func restoreTarget(markedUID: String,
+                          availableOutputUIDs: [String],
+                          blackHoleUID: String,
+                          builtInUID: String = "BuiltInSpeakerDevice") -> String? {
+    if availableOutputUIDs.contains(markedUID) { return markedUID }
+    let audible = availableOutputUIDs.filter { !isBlackHole(uid: $0, ourBlackHoleUID: blackHoleUID) }
+    return audible.first(where: { $0 == builtInUID }) ?? audible.first
+}
+
 /// The system's default output device, by UID.
 ///
 /// Main thread / control thread only. Never reachable from an IOProc.

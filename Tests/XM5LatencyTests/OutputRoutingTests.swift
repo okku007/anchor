@@ -36,3 +36,70 @@ final class OutputRoutingTests: XCTestCase {
                                      currentOutputIsBlackHole: true), .nothingToDo)
     }
 }
+
+/// Choosing what to hand the output back to when the remembered device is gone.
+///
+/// The marker records the device the system was on before the takeover, and on this
+/// machine that device is usually the earbuds themselves. Restoring them fails the
+/// moment they are the thing that disconnected, and the old behaviour then left the
+/// system sitting on BlackHole - which is a null sink, so the user hears nothing and
+/// has to fix it by hand. macOS itself falls back to the built-in output when
+/// Bluetooth headphones vanish; this matches that.
+final class RestoreTargetTests: XCTestCase {
+
+    private let blackHole = "BlackHole2ch_UID"
+    private let buds = "80-99-E7-FC-1F-76:output"
+    private let builtIn = "BuiltInSpeakerDevice"
+
+    func testTheRememberedDeviceWinsWhenItIsHere() {
+        XCTAssertEqual(restoreTarget(markedUID: buds,
+                                     availableOutputUIDs: [buds, blackHole, builtIn],
+                                     blackHoleUID: blackHole),
+                       buds)
+    }
+
+    func testAnAbsentDeviceFallsBackToTheBuiltInOutput() {
+        // The bug this exists for: buds marked, buds gone, user stranded on BlackHole.
+        XCTAssertEqual(restoreTarget(markedUID: buds,
+                                     availableOutputUIDs: [blackHole, builtIn],
+                                     blackHoleUID: blackHole),
+                       builtIn)
+    }
+
+    func testWithNoBuiltInAnyRealOutputBeatsSilence() {
+        // A Mac mini with a dock and no speakers of its own.
+        XCTAssertEqual(restoreTarget(markedUID: buds,
+                                     availableOutputUIDs: [blackHole, "DockHDMI"],
+                                     blackHoleUID: blackHole),
+                       "DockHDMI")
+    }
+
+    func testBlackHoleIsNeverChosenOnTheUsersBehalf() {
+        // Picking it would be choosing silence for them, which is the whole failure.
+        XCTAssertNil(restoreTarget(markedUID: buds,
+                                   availableOutputUIDs: [blackHole],
+                                   blackHoleUID: blackHole))
+    }
+
+    func testOtherBlackHoleVariantsAreAlsoRefused() {
+        // Same reasoning as systemOutputIsBlackHole: a 16ch variant is just as silent.
+        XCTAssertNil(restoreTarget(markedUID: buds,
+                                   availableOutputUIDs: ["BlackHole16ch_UID"],
+                                   blackHoleUID: blackHole))
+    }
+
+    func testDeliberatelyChosenBlackHoleIsStillRestored() {
+        // If they were ON BlackHole before the takeover, that is their setup - OBS, a
+        // capture chain - and overriding it would be second-guessing a real choice.
+        // Only the fallback path refuses BlackHole, never the remembered device.
+        XCTAssertEqual(restoreTarget(markedUID: blackHole,
+                                     availableOutputUIDs: [blackHole, builtIn],
+                                     blackHoleUID: blackHole),
+                       blackHole)
+    }
+
+    func testNothingToChooseFromIsNil() {
+        XCTAssertNil(restoreTarget(markedUID: buds, availableOutputUIDs: [],
+                                   blackHoleUID: blackHole))
+    }
+}

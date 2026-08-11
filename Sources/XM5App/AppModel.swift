@@ -136,7 +136,12 @@ final class AppModel {
     }
 
     private func tearDown() {
-        session?.stop()
+        if let session {
+            session.stop()
+            // stop() announces when it could not give the output back to the device it
+            // took it from, and this is the last moment anything can read that.
+            append(session.drainMessages())
+        }
         session = nil
         pausedSince = nil
         snapshot = SessionSnapshot()
