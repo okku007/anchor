@@ -38,9 +38,16 @@ final class AppModel {
         }
     }
 
+    /// The window's theme. Persisted for the same reason the switch is: a choice you
+    /// must re-make every launch is one you stop making.
+    var appearance: Appearance {
+        didSet { UserDefaults.standard.set(appearance.stored, forKey: Self.appearanceKey) }
+    }
+
     // MARK: Private
 
     private static let switchKey = "spatialAudioOn"
+    private static let appearanceKey = "appearance"
     private static let logLimit = 200
 
     private var session: RenderSession?
@@ -53,6 +60,7 @@ final class AppModel {
 
     init() {
         spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
+        appearance = Appearance(stored: UserDefaults.standard.string(forKey: Self.appearanceKey))
         if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
             startupProblem = .fault(refusal)
             spatialAudioOn = false

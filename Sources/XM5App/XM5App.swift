@@ -19,5 +19,18 @@ struct XM5App: App {
                                           snapshot: model.snapshot).symbolName)
         }
         .menuBarExtraStyle(.window)
+
+        Window("XM5 head tracking", id: "main") {
+            WindowView(model: model)
+                .onAppear {
+                    // An LSUIElement app's window otherwise has no app menu at all -
+                    // no ⌘W, no ⌘Q, and focus behaves strangely. Promote while it is
+                    // open, demote when it closes.
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .onDisappear { NSApp.setActivationPolicy(.accessory) }
+        }
+        .windowResizability(.contentSize)
     }
 }

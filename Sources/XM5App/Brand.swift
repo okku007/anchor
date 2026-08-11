@@ -22,8 +22,8 @@ enum Brand {
 
     // MARK: Semantic, resolved per appearance
 
-    /// Two themes, not five: `nardo` in dark, `cream` in light. A theme picker in a
-    /// menu-bar utility is weight with no payoff.
+    /// Two themes, not five: `nardo` in dark, `cream` in light. The window picks between
+    /// them (see `Appearance`); inventing more paint is the weight with no payoff.
     static let windowBackground = dynamic(light: 0xF3EFE4, dark: 0x1E2020)
     static let panel            = dynamic(light: 0xFBF8F0, dark: 0x252828)
     static let sunken           = dynamic(light: 0xECE6D7, dark: 0x151717)
