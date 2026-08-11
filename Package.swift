@@ -19,12 +19,16 @@ let package = Package(
             dependencies: ["XM5Render"]
         ),
         .target(
+            name: "XM5Session",
+            dependencies: ["XM5Latency", "XM5Render", "XM5Tracking"]
+        ),
+        .target(
             name: "XM5Latency",
             dependencies: ["RTPrimitives", "XM5Render"]
         ),
         .executableTarget(
             name: "xm5-latency",
-            dependencies: ["XM5Latency", "XM5Render", "XM5Tracking", "RTPrimitives"]
+            dependencies: ["XM5Latency", "XM5Render", "XM5Tracking", "XM5Session", "RTPrimitives"]
         ),
         .testTarget(
             name: "XM5LatencyTests",
@@ -37,6 +41,10 @@ let package = Package(
         .testTarget(
             name: "XM5TrackingTests",
             dependencies: ["XM5Tracking", "XM5Render"]
+        ),
+        .testTarget(
+            name: "XM5SessionTests",
+            dependencies: ["XM5Session", "XM5Latency", "XM5Render", "XM5Tracking"]
         ),
     ]
 )
