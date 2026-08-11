@@ -2,15 +2,41 @@ import AppKit   // NSPasteboard, for the log's Copy button
 import SwiftUI
 import XM5Session
 
-/// The window wears the brand, so it is the one surface where the choice means
-/// anything. SwiftUI's own scheme rather than the window's `NSAppearance`, so nothing
-/// else in the process is touched.
-private extension Appearance {
-    var colorScheme: ColorScheme? {
+/// The window wears the brand, so it is the one surface where the choice means anything.
+///
+/// Both knobs are set, from the same resolved value: SwiftUI's environment repaints the
+/// brand's colours in the same pass, and the window's appearance carries the AppKit
+/// chrome - titlebar, scrollbars, the segmented control - along with it.
+private extension Theme {
+    var colorScheme: ColorScheme {
         switch self {
-        case .system: nil
         case .light: .light
         case .dark: .dark
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+/// Reaches the hosting window, which SwiftUI's environment cannot repaint on its own.
+private struct WindowAppearance: NSViewRepresentable {
+    var appearance: NSAppearance?
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        // Straight away when the window is there, so the change lands in the same pass
+        // that draws it. Deferred only for the first layout, where there is no window
+        // yet to carry it.
+        if let window = view.window {
+            window.appearance = appearance
+        } else {
+            DispatchQueue.main.async { view.window?.appearance = appearance }
         }
     }
 }
@@ -32,7 +58,10 @@ struct WindowView: View {
         }
         .frame(width: 560, height: 640)
         .background(Brand.windowBackground)
-        .preferredColorScheme(model.appearance.colorScheme)
+        // Applied unconditionally. A modifier that comes and goes changes the view's
+        // identity, which rebuilds the subtree and throws the scroll position away.
+        .environment(\.colorScheme, model.theme.colorScheme)
+        .background(WindowAppearance(appearance: model.theme.nsAppearance))
         .onAppear { model.surfaceAppeared() }
         .onDisappear { model.surfaceDisappeared() }
     }

@@ -48,6 +48,14 @@ final class AppModel {
         didSet { UserDefaults.standard.set(appearance.stored, forKey: Self.appearanceKey) }
     }
 
+    /// What macOS is doing right now, watched rather than sampled once, so `system`
+    /// keeps following it while the window is open.
+    private(set) var systemIsDark = NSApplication.shared.effectiveAppearance.isDark
+
+    /// The one answer every surface is painted from. Resolved, never absent: AppKit and
+    /// SwiftUI disagree about what an unset appearance means, so neither is asked.
+    var theme: Theme { XM5Session.theme(appearance, systemIsDark: systemIsDark) }
+
     // MARK: Private
 
     private static let switchKey = "spatialAudioOn"
@@ -61,6 +69,7 @@ final class AppModel {
     private var pausedSince: Date?
     private let lock = InstanceLock()
     private let hotkey = GlobalHotkey()
+    private var systemAppearance: NSKeyValueObservation?
 
     init() {
         spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
@@ -70,6 +79,10 @@ final class AppModel {
             spatialAudioOn = false
         }
         rescheduleTimer()
+
+        systemAppearance = NSApplication.shared.observe(\.effectiveAppearance) { app, _ in
+            MainActor.assumeIsolated { AppModel.shared.systemIsDark = app.effectiveAppearance.isDark }
+        }
 
         // Recenter is the most-used action and the one most often wanted without
         // looking at the screen.

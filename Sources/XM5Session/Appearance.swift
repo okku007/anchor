@@ -20,3 +20,24 @@ public enum Appearance: String, CaseIterable, Equatable, Sendable {
         self = stored.flatMap(Appearance.init(rawValue:)) ?? .system
     }
 }
+
+/// The theme actually in force. Always one of two - there is no "unset" for a caller to
+/// interpret, which is the whole point of resolving it here.
+public enum Theme: Equatable, Sendable {
+    case light
+    case dark
+}
+
+/// The user's choice against what macOS is currently doing.
+///
+/// "Follow the system" is answered here rather than by leaving something unset. AppKit's
+/// `NSAppearance` and SwiftUI's environment both have an absent value, they disagree
+/// about what it means, and letting either of them decide is what made the window stick
+/// on the wrong theme.
+public func theme(_ choice: Appearance, systemIsDark: Bool) -> Theme {
+    switch choice {
+    case .system: return systemIsDark ? .dark : .light
+    case .light:  return .light
+    case .dark:   return .dark
+    }
+}

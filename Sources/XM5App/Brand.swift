@@ -105,7 +105,7 @@ enum Brand {
     }
 }
 
-private extension NSAppearance {
+extension NSAppearance {
     var isDark: Bool {
         bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
