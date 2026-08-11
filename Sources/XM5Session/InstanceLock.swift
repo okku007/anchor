@@ -58,7 +58,12 @@ public final class InstanceLock {
 
     deinit { release() }
 
+    /// Idempotent, because a front-end re-checks before every session it builds and
+    /// flock contends per open file description - re-opening would make this instance
+    /// refuse itself and name its own pid.
     public func acquire(name: String) -> LockResult {
+        guard descriptor < 0 else { return .acquired }
+
         let fd = open(url.path, O_CREAT | O_RDWR, 0o644)
         guard fd >= 0 else {
             return .unavailable(String(cString: strerror(errno)))

@@ -160,6 +160,15 @@ final class AppModel {
 
     private func construct() {
         lastAttempt = Date()
+
+        // Re-checked rather than trusted from launch: the switch can be turned on at any
+        // time, including after the CLI took the devices, and nothing else stops two
+        // front-ends rendering at once. Idempotent, so holding it already costs nothing.
+        if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
+            startupProblem = .fault(refusal)
+            return
+        }
+
         do {
             let session = try RenderSession(bufferFrames: 256,
                                             sampleRate: 44100,
