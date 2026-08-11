@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- XM5 head tracking.
+       The master mark.
+       The field is tilted off the frame and the head is turned inside it: the soundstage
+       holds still while you turn, which is the whole product in one shape.
+       Authored in 64 units on Apple's macOS icon grid - an 824pt rounded square centred
+       on a 1024pt canvas - so the tile sits at the same size as every other app in the
+       Dock. Palette is the SlothieSmooth house pair: nardo #1E2020, sage #BFDCC9. -->
+  <g transform="translate(100 100) scale(12.875)">
+    <rect width="64" height="64" rx="14.4" fill="#1E2020"/>
+    <g transform="rotate(18 32 32)">
+      <g fill="none" stroke="#BFDCC9" stroke-linecap="round" stroke-width="4">
+        <path d="M18.5 21 A17 17 0 0 0 18.5 43"/>
+        <path d="M45.5 21 A17 17 0 0 1 45.5 43"/>
+        <path d="M11.5 15 A26 26 0 0 0 11.5 49" opacity="0.5"/>
+        <path d="M52.5 15 A26 26 0 0 1 52.5 49" opacity="0.5"/>
+      </g>
+    </g>
+    <g transform="rotate(38 32 32)">
+      <path d="M32.00 20.00 L37.85 27.31 A7.5 7.5 0 1 1 26.15 27.31 Z" fill="#BFDCC9"/>
+    </g>
+  </g>
+</svg>

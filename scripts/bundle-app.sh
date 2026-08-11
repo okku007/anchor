@@ -11,11 +11,20 @@ EXECUTABLE="${1:?usage: bundle-app.sh <executable> <app-name> <bundle-id> [ui-el
 APP_NAME="${2:?missing app name}"
 BUNDLE_ID="${3:?missing bundle id}"
 UI_ELEMENT="${4:-false}"
+ICON="${5:-assets/logo/AppIcon.icns}"
 
 APP="build/${APP_NAME}.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$EXECUTABLE" "$APP/Contents/MacOS/${APP_NAME}"
+
+# Optional so the script still assembles a runnable bundle before an icon exists. Without
+# one macOS falls back to the generic blank document in Finder, the Dock and Cmd-Tab.
+ICON_KEY=""
+if [ -f "$ICON" ]; then
+    cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
+    ICON_KEY="<key>CFBundleIconFile</key><string>AppIcon</string>"
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,6 +39,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><${UI_ELEMENT}/>
+    ${ICON_KEY}
 
     <!-- TCC judges the bundle, not the code. The CLI has always inherited the
          terminal's grants, which is why every hardware pass through Stage 2 passed
