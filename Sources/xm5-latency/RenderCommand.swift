@@ -22,6 +22,22 @@ import XM5Tracking
 private nonisolated(unsafe) var savedTermios = termios()
 private nonisolated(unsafe) var termiosSaved = false
 
+/// Set by the SIGINT/SIGTERM handler, read by the render loop.
+///
+/// The handler cannot shut the session down itself. `stop()` takes CoreAudio's locks
+/// and allocates, and a signal handler may do neither — a Ctrl-C that lands inside the
+/// HAL would deadlock against the lock it is already holding. So the handler does the
+/// one thing it is allowed to do, and the loop performs the ordinary shutdown on its
+/// next pass, within a tick. That shutdown is what hands the system output back; before
+/// routing existed, `_exit` from the handler cost nothing but a missing newline.
+///
+/// A second signal is taken as "I meant it" and leaves immediately, on the assumption
+/// that the loop is wedged. The output device is then left on BlackHole, which is
+/// exactly the case the marker on disk exists to repair at the next launch.
+/// `nonisolated(unsafe)` for the same reason as the termios state above: a signal
+/// handler is a C function pointer outside Swift's concurrency model entirely.
+private nonisolated(unsafe) var interrupted = sig_atomic_t(0)
+
 private func enterRawMode() {
     guard tcgetattr(STDIN_FILENO, &savedTermios) == 0 else { return }
     termiosSaved = true
@@ -144,8 +160,13 @@ func runRender(_ arguments: [String]) {
         exit(5)
     }
 
-    // The saved-calibration note, or the reason a saved file was rejected. Printed
-    // before the terminal changes mode, which is where it has always appeared.
+    // Before anything is taken over: a previous run may have died holding the system
+    // output, and that is silence the user is sitting in right now.
+    session.repairRoutingIfNeeded()
+
+    // The saved-calibration note, the reason a saved file was rejected, and any repair
+    // just performed. Printed before the terminal changes mode, which is where these
+    // have always appeared.
     for message in session.drainMessages() { print(message.text) }
 
     if arguments.contains("--bypass") { session.setBypass(true) }
@@ -164,13 +185,20 @@ func runRender(_ arguments: [String]) {
     }
 
     atexit { restoreTerminal() }
-    signal(SIGINT) { _ in restoreTerminal(); _exit(130) }
-    signal(SIGTERM) { _ in restoreTerminal(); _exit(130) }
+    signal(SIGINT) { _ in
+        if interrupted != 0 { restoreTerminal(); _exit(130) }
+        interrupted = 1
+    }
+    signal(SIGTERM) { _ in
+        if interrupted != 0 { restoreTerminal(); _exit(130) }
+        interrupted = 1
+    }
     enterRawMode()
 
     print("""
     Rendering \(session.inputName) -> \(session.outputName) through \(session.hrirSubject).
-    Set the system output to BlackHole 2ch and play something.
+    System output is now BlackHole 2ch; play something. Your own device comes back
+    when this quits.
 
       left/right arrows  yaw          up/down arrows  pitch
       0 9 8 7            snap source to 0 / 90 / 180 / 270 degrees
@@ -202,6 +230,10 @@ func runRender(_ arguments: [String]) {
     applySources()
 
     while running {
+        // Ctrl-C and SIGTERM leave by the same door as `q`, so the output device is
+        // restored and the diagnostics still print.
+        if interrupted != 0 { running = false }
+
         // Non-blocking read. Arrow keys arrive as ESC '[' followed by A-D.
         var byte: UInt8 = 0
         while read(STDIN_FILENO, &byte, 1) == 1 {
@@ -307,4 +339,8 @@ func runRender(_ arguments: [String]) {
                    whileRendering: whileRendering,
                    restarts: restarts,
                    overflowed: rt_trap_overflowed()))
+
+    // A signalled run is still a signalled run: it now gets to shut down first, but
+    // the exit code it reports is the one it always reported.
+    if interrupted != 0 { exit(130) }
 }

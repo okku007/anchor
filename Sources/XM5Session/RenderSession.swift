@@ -302,6 +302,39 @@ public final class RenderSession {
 
     public var isRunning: Bool { engine.isRunning }
 
+    /// Whether the system is currently playing into BlackHole.
+    ///
+    /// Matched on the name as well as our own UID because the user may have a
+    /// different BlackHole variant selected than the one we render from — a 16ch
+    /// device is just as silent to sit on as the 2ch one we opened.
+    private func systemOutputIsBlackHole() -> Bool {
+        guard let current = SystemOutput.currentUID() else { return false }
+        return current == blackHoleUID || current.localizedCaseInsensitiveContains("blackhole")
+    }
+
+    /// Call once before `start()`. If a previous run died without restoring the system
+    /// output, the user is sitting in silence with BlackHole selected and nothing on
+    /// screen explaining it. Repair that before taking anything over again.
+    public func repairRoutingIfNeeded() {
+        switch routingRepair(marker: markerStore.load(),
+                             engineRunning: engine.isRunning,
+                             currentOutputIsBlackHole: systemOutputIsBlackHole()) {
+        case .nothingToDo:
+            break
+        case .restore(let uid):
+            if SystemOutput.set(uid: uid) {
+                say("restored the system output a previous run left on BlackHole")
+                markerStore.clear()
+            }
+            // A failed restore keeps the marker. The remembered device is simply not
+            // here yet — the buds are off, the dock is unplugged — and a later launch
+            // can still put it back. Clearing now would leave the user on BlackHole
+            // with nothing left that knows where they came from.
+        case .clearStaleMarker:
+            markerStore.clear()
+        }
+    }
+
     public func start() throws {
         // Re-arms `stop()`. Set before the engine, not after, so a `start()` that
         // throws half way still leaves a `stop()` able to tear down what did come up.
@@ -311,6 +344,21 @@ public final class RenderSession {
         } catch {
             throw SessionStartupError.engineUnavailable("\(error)")
         }
+
+        // Routing is taken over once the engine is actually up: a start that throws
+        // must not leave the user on a silent BlackHole to discover for themselves.
+        //
+        // Within the takeover the order is the other way round — marker to disk first,
+        // switch second. A crash between the two costs nothing, while the reverse
+        // order strands the user with no record of what to restore.
+        //
+        // Nothing to do if they were already on BlackHole: they put themselves there,
+        // so there is no previous device of ours to remember or to give back.
+        if let previous = SystemOutput.currentUID(), previous != blackHoleUID {
+            try? markerStore.save(RoutingMarker(previousDeviceUID: previous))
+            SystemOutput.set(uid: blackHoleUID)
+        }
+
         tracker.start()
 
         // BUILD_SPEC §5.5 item 4: the buds vanishing from CoreAudio is a separate
@@ -327,6 +375,18 @@ public final class RenderSession {
         stopped = true
         engine.stop()
         tracker.stop()
+
+        // Give the output back. The `stopped` gate above is what makes this safe to
+        // have here: `deinit` calls `stop()` too, and a second restore would fire
+        // after the front-end had finished, silently overriding an output device the
+        // user may have chosen in the meantime.
+        //
+        // The marker survives a failed restore, for the same reason as in
+        // `repairRoutingIfNeeded`: the device being absent now does not mean it will
+        // be absent at the next launch.
+        if let marker = markerStore.load(), SystemOutput.set(uid: marker.previousDeviceUID) {
+            markerStore.clear()
+        }
     }
 
     // MARK: Messages
