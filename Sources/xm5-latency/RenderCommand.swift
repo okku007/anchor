@@ -128,6 +128,14 @@ private func printMessage(_ message: SessionMessage) {
 /// that sets the tick rate. The engine, the tracker, calibration and the recovery
 /// paths live in the session, so the app can have all of them without a tty.
 func runRender(_ arguments: [String]) {
+    // One front-end owns the devices at a time. Held for the whole run: `lock` is a
+    // local here, and this function does not return until the run is over.
+    let lock = InstanceLock()
+    if let refusal = lockRefusal(lock.acquire(name: "the render command")) {
+        print(refusal)
+        exit(6)
+    }
+
     let bufferFrames = UInt32(intOption(arguments, "--buffer", default: 256))
     let probeMilliseconds = intOption(arguments, "--probe-delay-ms", default: 150)
     var leftAzimuth = Float(intOption(arguments, "--az-left", default: -30))
