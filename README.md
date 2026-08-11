@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/banner.png" alt="xm5-head-tracking" width="640">
+</p>
+
 # xm5-head-tracking-macos
 
 Head-tracked spatial audio on macOS for the Sony WF-1000XM5, using the earbuds'
