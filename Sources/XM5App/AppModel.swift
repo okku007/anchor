@@ -22,9 +22,9 @@ final class AppModel {
     private(set) var snapshot = SessionSnapshot()
     private(set) var log: [SessionMessage] = []
     private(set) var engaged = false
-    /// Why the session could not be built, in the words the CLI would have used.
-    /// Cleared the moment one comes up.
-    private(set) var startupProblem: String?
+    /// Why there is no session: either the buds are simply away, or something the user
+    /// has to act on. Cleared the moment a session comes up.
+    private(set) var startupProblem: StartupProblem?
     private(set) var hotkeyProblem: String?
 
     /// Persisted, because a switch you must re-flip after every bud reconnect is one
@@ -53,7 +53,7 @@ final class AppModel {
     init() {
         spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
         if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
-            startupProblem = refusal
+            startupProblem = .fault(refusal)
             spatialAudioOn = false
         }
         rescheduleTimer()
@@ -129,9 +129,9 @@ final class AppModel {
         } catch let error as SessionStartupError {
             // Reported, not logged and forgotten: with the buds off this is the whole
             // explanation for why nothing is happening.
-            startupProblem = error.message
+            startupProblem = StartupProblem(error)
         } catch {
-            startupProblem = "\(error)"
+            startupProblem = .fault("\(error)")
         }
     }
 
