@@ -25,3 +25,38 @@ public func statusText(for snapshot: SessionSnapshot) -> String {
         return "Looking for the head tracker"
     }
 }
+
+/// Why the app has no session, as the app reads it rather than as the session threw it.
+///
+/// The distinction the CLI never had to draw: a terminal is run on purpose and every
+/// failure is worth a line, while a menu-bar app spends most of its life with the buds
+/// simply not there. That is a state, not a fault, and must not read as one.
+public enum StartupProblem: Equatable, Sendable {
+    /// The buds or BlackHole are not present. Normal. Retried automatically.
+    case waitingForDevices
+    /// Something the user has to act on, in the words the session used.
+    case fault(String)
+
+    public init(_ error: SessionStartupError) {
+        switch error {
+        case .devicesMissing:
+            self = .waitingForDevices
+        default:
+            self = .fault(error.message)
+        }
+    }
+}
+
+/// The one sentence a front-end shows, from everything it knows.
+///
+/// A fault outranks the switch because the lock refusal arrives with the switch forced
+/// off, and it is the only answer to "why does this switch do nothing".
+public func surfaceStatus(switchOn: Bool,
+                          engaged: Bool,
+                          problem: StartupProblem?,
+                          snapshot: SessionSnapshot) -> String {
+    if case .fault(let message) = problem { return message }
+    if !switchOn { return "Off" }
+    if !engaged { return "Waiting for the buds" }
+    return statusText(for: snapshot)
+}
