@@ -49,6 +49,7 @@ final class AppModel {
     private var lastAttempt = Date.distantPast
     private var pausedSince: Date?
     private let lock = InstanceLock()
+    private let hotkey = GlobalHotkey()
 
     init() {
         spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
@@ -57,6 +58,12 @@ final class AppModel {
             spatialAudioOn = false
         }
         rescheduleTimer()
+
+        // Recenter is the most-used action and the one most often wanted without
+        // looking at the screen.
+        hotkeyProblem = hotkey.register { [weak self] in
+            MainActor.assumeIsolated { self?.recenter() }
+        }
     }
 
     // MARK: Commands
