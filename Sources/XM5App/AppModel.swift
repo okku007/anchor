@@ -1,0 +1,163 @@
+import AppKit
+import Foundation
+import Observation
+import SwiftUI
+import XM5Session
+
+/// Everything the app knows, in one place on the main actor.
+///
+/// The session is optional on purpose: "no session" is a normal state, not an error.
+/// The buds are away more often than they are here, and the app has to sit patiently
+/// through that rather than treating it as a failure to report.
+///
+/// This is the CLI's loop with the terminal removed. It reads keys from SwiftUI instead
+/// of a tty and draws into views instead of a status line, but the order of operations
+/// inside `tick()` is the same one the Stage 2 runbook signed off.
+@MainActor
+@Observable
+final class AppModel {
+
+    // MARK: Published state
+
+    private(set) var snapshot = SessionSnapshot()
+    private(set) var log: [SessionMessage] = []
+    private(set) var engaged = false
+    /// Why the session could not be built, in the words the CLI would have used.
+    /// Cleared the moment one comes up.
+    private(set) var startupProblem: String?
+    private(set) var hotkeyProblem: String?
+
+    /// Persisted, because a switch you must re-flip after every bud reconnect is one
+    /// you stop using. See the 11 Aug design note.
+    var spatialAudioOn: Bool {
+        didSet {
+            UserDefaults.standard.set(spatialAudioOn, forKey: Self.switchKey)
+            // Act now rather than up to a second from now: this is the one piece of
+            // state the user changes by hand and expects to hear immediately.
+            tick()
+        }
+    }
+
+    // MARK: Private
+
+    private static let switchKey = "spatialAudioOn"
+    private static let logLimit = 200
+
+    private var session: RenderSession?
+    private var timer: Timer?
+    private var visibleSurfaces = 0
+    private var lastAttempt = Date.distantPast
+    private var pausedSince: Date?
+    private let lock = InstanceLock()
+
+    init() {
+        spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
+        if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
+            startupProblem = refusal
+            spatialAudioOn = false
+        }
+        rescheduleTimer()
+    }
+
+    // MARK: Commands
+
+    func recenter() { session?.recenter() }
+    func toggleBypass() { session.map { $0.setBypass(!$0.isBypassed) } }
+    func beginCalibration() { session?.beginCalibration() }
+    func requestReconnect() { session?.requestReconnect() }
+
+    /// A surface is a popover or a window. While one is on screen the tick has to run at
+    /// the sensor's real rate; with none, once a second is plenty to notice the buds
+    /// arriving. A menu-bar app that runs a 25 Hz timer all day is rude to the battery.
+    func surfaceAppeared() {
+        visibleSurfaces += 1
+        rescheduleTimer()
+    }
+
+    func surfaceDisappeared() {
+        visibleSurfaces = max(0, visibleSurfaces - 1)
+        rescheduleTimer()
+    }
+
+    // MARK: The periodic body
+
+    func tick() {
+        switch engagement(desired: spatialAudioOn,
+                          hasSession: session != nil,
+                          secondsSinceAttempt: Date().timeIntervalSince(lastAttempt),
+                          secondsPaused: pausedSince.map { -$0.timeIntervalSinceNow } ?? 0) {
+        case .hold:
+            break
+        case .construct:
+            construct()
+        case .tearDown:
+            tearDown()
+        }
+
+        if let session {
+            snapshot = session.tick()
+            append(session.drainMessages())
+            // Tracked here rather than inside the session because the grace is the
+            // app's policy: the CLI has no equivalent and should not grow one.
+            if snapshot.engineRunning {
+                pausedSince = nil
+            } else if pausedSince == nil {
+                pausedSince = Date()
+            }
+        }
+
+        engaged = session != nil
+        rescheduleTimer()
+    }
+
+    // MARK: Session lifecycle
+
+    private func construct() {
+        lastAttempt = Date()
+        do {
+            let session = try RenderSession(bufferFrames: 256,
+                                            sampleRate: 44100,
+                                            tableURL: nil)
+            // Before taking anything over: a previous run may have died holding the
+            // system output, and that is silence the user is sitting in right now.
+            session.repairRoutingIfNeeded()
+            try session.start()
+            self.session = session
+            pausedSince = nil
+            startupProblem = nil
+            append(session.drainMessages())
+        } catch let error as SessionStartupError {
+            // Reported, not logged and forgotten: with the buds off this is the whole
+            // explanation for why nothing is happening.
+            startupProblem = error.message
+        } catch {
+            startupProblem = "\(error)"
+        }
+    }
+
+    private func tearDown() {
+        session?.stop()
+        session = nil
+        pausedSince = nil
+        snapshot = SessionSnapshot()
+    }
+
+    // MARK: Plumbing
+
+    private func append(_ messages: [SessionMessage]) {
+        log = capped(log, adding: messages, limit: Self.logLimit)
+    }
+
+    private func rescheduleTimer() {
+        // 25 Hz is the rate BUILD_SPEC §5 Stage 2 specifies for the sensor.
+        let wanted = (session != nil || visibleSurfaces > 0) ? 0.04 : 1.0
+        guard timer?.timeInterval != wanted else { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: wanted, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        // Keeps ticking while a menu is tracking, which is exactly when the popover is
+        // open and the numbers are being watched.
+        RunLoop.main.add(timer!, forMode: .common)
+    }
+}
