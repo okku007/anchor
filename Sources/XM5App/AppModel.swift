@@ -17,6 +17,10 @@ import XM5Session
 @Observable
 final class AppModel {
 
+    /// One per process, because the instance lock allows exactly one anyway and the
+    /// terminate handler has to reach the same object the scenes are drawing.
+    static let shared = AppModel()
+
     // MARK: Published state
 
     private(set) var snapshot = SessionSnapshot()
@@ -92,6 +96,20 @@ final class AppModel {
     func surfaceDisappeared() {
         visibleSurfaces = max(0, visibleSurfaces - 1)
         rescheduleTimer()
+    }
+
+    /// The last thing this process does.
+    ///
+    /// Nothing else runs it: `NSApplication.terminate` does not unwind the app, so a
+    /// session left running here dies holding the system output on BlackHole - silence,
+    /// with no app left on screen to explain it. That is the failure c093f67 was about,
+    /// reached through a different door. The CLI has always had the equivalent in its
+    /// `atexit` and signal handlers.
+    func shutDown() {
+        timer?.invalidate()
+        timer = nil
+        tearDown()
+        lock.release()
     }
 
     // MARK: The periodic body
