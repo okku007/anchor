@@ -77,6 +77,11 @@ These are inherent, documented rather than fought:
   them over multipoint suppresses it entirely. Audio always keeps working; the
   tool tells you when tracking cannot start and offers to cycle the link.
 
+## License
+
+This project is licensed under the GNU Affero General Public License v3.0.
+See [LICENSE](LICENSE) for details.
+
 ## Credits
 
 HRTF data from the SADIE II database (University of York). See
