@@ -262,6 +262,9 @@ public final class PassthroughEngine {
     /// `output.id` directly from outside would capture an ID that a reconnect
     /// can invalidate at any moment.
     public var outputDeviceID: AudioObjectID { output.id }
+    /// The input device, for callers that need to read a property off BlackHole —
+    /// its volume lives on the output scope of this same object.
+    public var inputDeviceID: AudioObjectID { input.id }
     public var outputDeviceName: String { output.name }
 
     private let sampleRate: Double
