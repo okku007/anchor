@@ -123,7 +123,10 @@ public enum DeviceVolume {
                                     _ element: UInt32,
                                     _ value: Float) -> Bool {
         var address = Self.address(selector, element)
-        var scalar = Float32(value)
+        // Clamped here as well as at the caller: this is a public entry point onto
+        // hardware the user is wearing, and the guarantee should not rest on every
+        // future caller remembering.
+        var scalar = Float32(clampVolume(Double(value)))
         return AudioObjectSetPropertyData(id, &address, 0, nil,
                                           UInt32(MemoryLayout<Float32>.size),
                                           &scalar) == noErr
