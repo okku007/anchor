@@ -60,3 +60,10 @@ public func surfaceStatus(switchOn: Bool,
     if !engaged { return "Waiting for the buds" }
     return statusText(for: snapshot)
 }
+
+/// Volume as the user reads it, clamped and rounded. Shared by the popover and the
+/// window so the two surfaces cannot disagree about the same number.
+public func volumePercent(_ value: Double) -> String {
+    let bounded = value.isFinite ? min(1, max(0, value)) : 0
+    return "\(Int((bounded * 100).rounded()))%"
+}

@@ -62,3 +62,44 @@ final class ActionAvailabilityTests: XCTestCase {
         }
     }
 }
+
+/// The slider drives the buds' own hardware volume, so it needs a running engine and
+/// a device that exposes a control at all.
+final class VolumeAvailabilityTests: XCTestCase {
+
+    private func snapshot(_ build: (inout SessionSnapshot) -> Void) -> SessionSnapshot {
+        var s = SessionSnapshot()
+        s.engineRunning = true
+        s.outputVolume = 0.5
+        build(&s)
+        return s
+    }
+
+    func testTheSliderIsLiveWhenTheBudsExposeAControl() {
+        XCTAssertEqual(volumeAvailability(for: snapshot { _ in }),
+                       Availability(enabled: true, reason: nil))
+    }
+
+    func testTheSliderIsRefusedWithNoEngine() {
+        let result = volumeAvailability(for: snapshot { $0.engineRunning = false })
+        XCTAssertFalse(result.enabled)
+        XCTAssertEqual(result.reason, "Turn spatial audio on first")
+    }
+
+    func testTheSliderIsRefusedOnADeviceWithNoVolumeControl() {
+        // Multipoint and HFP both land here. A normal state, reported plainly.
+        let result = volumeAvailability(for: snapshot { $0.outputVolume = nil })
+        XCTAssertFalse(result.enabled)
+        XCTAssertEqual(result.reason, "This output has no volume control")
+    }
+
+    func testEveryVolumeRefusalCarriesAReason() {
+        let refusals = [
+            volumeAvailability(for: snapshot { $0.engineRunning = false }),
+            volumeAvailability(for: snapshot { $0.outputVolume = nil }),
+        ]
+        for refusal in refusals {
+            XCTAssertNotNil(refusal.reason, "a disabled control with no reason is a dead end")
+        }
+    }
+}

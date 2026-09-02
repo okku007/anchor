@@ -57,3 +57,22 @@ final class StatusTextTests: XCTestCase {
         }
     }
 }
+
+/// Volume as the user reads it. A raw float on a readout is noise.
+final class VolumePercentTests: XCTestCase {
+
+    func testAWholeValueReadsAsAWholePercentage() {
+        XCTAssertEqual(volumePercent(1.0), "100%")
+        XCTAssertEqual(volumePercent(0), "0%")
+    }
+
+    func testFloatingPointNoiseIsRoundedAway() {
+        XCTAssertEqual(volumePercent(0.6000000000000001), "60%")
+        XCTAssertEqual(volumePercent(0.755), "76%")
+    }
+
+    func testOutOfRangeValuesAreClampedRatherThanShown() {
+        XCTAssertEqual(volumePercent(1.4), "100%")
+        XCTAssertEqual(volumePercent(-0.2), "0%")
+    }
+}
