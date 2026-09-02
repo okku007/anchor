@@ -127,6 +127,14 @@ public final class RenderSession {
     private var outputVolumeControl: VolumeControl = .unsupported
     private var systemVolumeControl: VolumeControl = .unsupported
     private var volumeThrottle = VolumeWriteThrottle()
+    /// Volume is read on a slower clock than the tick. Every other thing `tick()`
+    /// touches is in-process, and this file's policy is that a HAL lookup does not
+    /// belong on a 25 Hz path. Five times a second is far below what anyone can see
+    /// on a slider.
+    private var lastVolumeRead = Date.distantPast
+    private var lastOutputVolume: Double?
+    private var lastSystemVolume: Double?
+    private static let volumeReadInterval: TimeInterval = 0.2
     /// `lazy` because `defaultRoutingMarkerURL()` creates the Application Support
     /// directory as a side effect of answering. A stored-property default would run
     /// that in the init prologue — before the table, device and HFP guards below — so
@@ -581,6 +589,11 @@ public final class RenderSession {
                 // would also fill a ring nothing is draining.
                 bypassBeforeLoss = bypassOn
                 engine.stop()
+                // The ID this control was resolved for is gone, and the HAL recycles IDs. Both
+                // reads and the write short-circuit on `.unsupported`, so this also stops the
+                // traffic and blanks the reading while the device is away.
+                outputVolumeControl = .unsupported
+                lastVolumeRead = .distantPast
                 bypassOn = true
                 XM5Render.setBypass(renderState, true)
                 say("output device disappeared — audio paused; reconnect the buds")
@@ -603,6 +616,7 @@ public final class RenderSession {
                     // The buds came back under a new AudioObjectID. The old control
                     // referred to a device that no longer exists.
                     outputVolumeControl = DeviceVolume.control(of: engine.outputDeviceID)
+                    lastVolumeRead = .distantPast
                     bypassOn = bypassBeforeLoss
                     XM5Render.setBypass(renderState, bypassOn)
                     lastReacquireError = nil
@@ -686,13 +700,19 @@ public final class RenderSession {
         // `stop()` re-baselines the rendering window.
         snapshot.rtWhileRendering = engine.violationsWhileRendering
         snapshot.outputRestarts = engine.outputRestarts
-        // Single property reads against IDs the engine already holds. Deliberately
-        // not DeviceDiscovery.all(), which describes every device in the system and
-        // would run 25 times a second here.
-        snapshot.outputVolume = DeviceVolume.read(engine.outputDeviceID,
-                                                  control: outputVolumeControl).map(Double.init)
-        snapshot.systemVolume = DeviceVolume.read(engine.inputDeviceID,
-                                                  control: systemVolumeControl).map(Double.init)
+        // Single property reads against IDs the engine already holds. Deliberately not
+        // DeviceDiscovery.all(), which describes every device in the system — and rate
+        // limited besides, because a HAL round-trip does not belong on the tick at all.
+        let volumeNow = Date()
+        if volumeNow.timeIntervalSince(lastVolumeRead) >= Self.volumeReadInterval {
+            lastVolumeRead = volumeNow
+            lastOutputVolume = DeviceVolume.read(engine.outputDeviceID,
+                                                 control: outputVolumeControl).map(Double.init)
+            lastSystemVolume = DeviceVolume.read(engine.inputDeviceID,
+                                                 control: systemVolumeControl).map(Double.init)
+        }
+        snapshot.outputVolume = lastOutputVolume
+        snapshot.systemVolume = lastSystemVolume
         snapshot.calibrationLabel = calibrationLabel
         snapshot.calibratingSecondsRemaining = calibrationRun.map {
             max(0, $0.deadline.timeIntervalSinceNow)
