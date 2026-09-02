@@ -33,3 +33,31 @@ public func clampVolume(_ value: Double) -> Float {
     guard value.isFinite else { return 0 }
     return Float(min(1, max(0, value)))
 }
+
+/// Coalesces slider traffic into at most one HAL write per interval.
+///
+/// Pure and time-injected so the coalescing is testable without sleeping. The value
+/// stays pending until a flush takes it, which is what guarantees the last position
+/// of a drag always reaches the device even if the drag ended between ticks.
+public struct VolumeWriteThrottle: Sendable {
+    public let minInterval: TimeInterval
+    private var pending: Float?
+    private var lastWrite: Date?
+
+    public init(minInterval: TimeInterval = 0.08) {
+        self.minInterval = minInterval
+    }
+
+    public mutating func request(_ value: Float) {
+        pending = value
+    }
+
+    /// The value to write now, or nil when there is nothing to write yet.
+    public mutating func flush(now: Date) -> Float? {
+        guard let value = pending else { return nil }
+        if let lastWrite, now.timeIntervalSince(lastWrite) < minInterval { return nil }
+        pending = nil
+        self.lastWrite = now
+        return value
+    }
+}
