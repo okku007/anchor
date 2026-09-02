@@ -58,6 +58,17 @@ final class AppModel {
         didSet { UserDefaults.standard.set(appearance.stored, forKey: Self.appearanceKey) }
     }
 
+    /// Not persisted. The buds keep their own volume across connections; storing a
+    /// copy would duplicate the very state whose staleness caused this feature.
+    var outputVolume: Double {
+        get { pendingVolume ?? snapshot.outputVolume ?? 0 }
+        set {
+            pendingVolume = newValue
+            pendingVolumeSetAt = Date()
+            session?.setOutputVolume(newValue)
+        }
+    }
+
     /// What macOS is doing right now, watched rather than sampled once, so `system`
     /// keeps following it while the window is open.
     private(set) var systemIsDark = NSApplication.shared.effectiveAppearance.isDark
@@ -71,6 +82,8 @@ final class AppModel {
     private static let switchKey = "spatialAudioOn"
     private static let appearanceKey = "appearance"
     private static let logLimit = 200
+    /// Long enough for a write to reach the buds and come back on a later tick.
+    private static let volumeEchoSettle: TimeInterval = 0.3
 
     private var desiredOn: Bool
     private var session: RenderSession?
@@ -78,6 +91,11 @@ final class AppModel {
     private var visibleSurfaces = 0
     private var lastAttempt = Date.distantPast
     private var pausedSince: Date?
+    /// The slider's value while the finger is down. The throttled write and the
+    /// tick's read-back disagree mid-drag, and letting the snapshot win makes the
+    /// slider jump backwards under the finger.
+    private var pendingVolume: Double?
+    private var pendingVolumeSetAt: Date?
     private let lock = InstanceLock()
     private let hotkey = GlobalHotkey()
     private var systemAppearance: NSKeyValueObservation?
@@ -161,6 +179,13 @@ final class AppModel {
             } else if pausedSince == nil {
                 pausedSince = Date()
             }
+        }
+
+        // Hand the slider back to the device once the write has had time to land.
+        if let setAt = pendingVolumeSetAt,
+           Date().timeIntervalSince(setAt) > Self.volumeEchoSettle {
+            pendingVolume = nil
+            pendingVolumeSetAt = nil
         }
 
         engaged = session != nil
