@@ -122,6 +122,11 @@ public final class RenderSession {
     /// Task 8 switches the system output onto BlackHole and puts it back; both need
     /// the UID rather than the ID, because IDs do not survive a reconnect.
     private let blackHoleUID: String
+    /// Resolved per device and again after every reconnect: a new AudioObjectID
+    /// carries no promise that the exposure is the same as the old one's.
+    private var outputVolumeControl: VolumeControl = .unsupported
+    private var systemVolumeControl: VolumeControl = .unsupported
+    private var volumeThrottle = VolumeWriteThrottle()
     /// `lazy` because `defaultRoutingMarkerURL()` creates the Application Support
     /// directory as a side effect of answering. A stored-property default would run
     /// that in the init prologue — before the table, device and HFP guards below — so
@@ -288,6 +293,10 @@ public final class RenderSession {
             messages.append(message)
         }
         self.tracker = tracker
+
+        // After the engine exists, because these read from the IDs it holds.
+        outputVolumeControl = DeviceVolume.control(of: engine.outputDeviceID)
+        systemVolumeControl = DeviceVolume.control(of: engine.inputDeviceID)
     }
 
     deinit {
@@ -492,6 +501,12 @@ public final class RenderSession {
         }
     }
 
+    /// Queued rather than written straight through: a slider drag would otherwise
+    /// put an AVRCP command on the Bluetooth link per view update.
+    public func setOutputVolume(_ value: Double) {
+        volumeThrottle.request(clampVolume(value))
+    }
+
     /// BUILD_SPEC §5.5 as amended: the buds sometimes reconnect without
     /// advertising the head-tracker node, and nothing on this side can
     /// make them. Cycling the link is the one lever we have.
@@ -585,6 +600,9 @@ public final class RenderSession {
             nextReacquire = Date().addingTimeInterval(1)
             do {
                 if try engine.reacquireOutput() {
+                    // The buds came back under a new AudioObjectID. The old control
+                    // referred to a device that no longer exists.
+                    outputVolumeControl = DeviceVolume.control(of: engine.outputDeviceID)
                     bypassOn = bypassBeforeLoss
                     XM5Render.setBypass(renderState, bypassOn)
                     lastReacquireError = nil
@@ -646,6 +664,11 @@ public final class RenderSession {
         let orientation = readOrientation(handoff)
         let (azimuth, elevation) = angles(rotateIntoHead(orientation, Vector3(x: 1, y: 0, z: 0)))
 
+        // One write at most per interval, from the one thread that owns HAL work.
+        if let value = volumeThrottle.flush(now: Date()) {
+            DeviceVolume.write(engine.outputDeviceID, control: outputVolumeControl, value)
+        }
+
         var snapshot = SessionSnapshot()
         snapshot.inputName = inputName
         snapshot.outputName = outputName
@@ -663,6 +686,13 @@ public final class RenderSession {
         // `stop()` re-baselines the rendering window.
         snapshot.rtWhileRendering = engine.violationsWhileRendering
         snapshot.outputRestarts = engine.outputRestarts
+        // Single property reads against IDs the engine already holds. Deliberately
+        // not DeviceDiscovery.all(), which describes every device in the system and
+        // would run 25 times a second here.
+        snapshot.outputVolume = DeviceVolume.read(engine.outputDeviceID,
+                                                  control: outputVolumeControl).map(Double.init)
+        snapshot.systemVolume = DeviceVolume.read(engine.inputDeviceID,
+                                                  control: systemVolumeControl).map(Double.init)
         snapshot.calibrationLabel = calibrationLabel
         snapshot.calibratingSecondsRemaining = calibrationRun.map {
             max(0, $0.deadline.timeIntervalSinceNow)
