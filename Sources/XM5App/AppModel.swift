@@ -69,6 +69,13 @@ final class AppModel {
         }
     }
 
+    /// The same value as `outputVolume`, but honest about not having one. The slider
+    /// needs a Double and falls back to 0; a reading that says "0%" when the buds are
+    /// at full is a different thing from one that says it does not know.
+    var outputVolumeReading: String {
+        (pendingVolume ?? snapshot.outputVolume).map(volumePercent) ?? "—"
+    }
+
     /// What macOS is doing right now, watched rather than sampled once, so `system`
     /// keeps following it while the window is open.
     private(set) var systemIsDark = NSApplication.shared.effectiveAppearance.isDark
@@ -83,6 +90,9 @@ final class AppModel {
     private static let appearanceKey = "appearance"
     private static let logLimit = 200
     /// Long enough for a write to reach the buds and come back on a later tick.
+    ///
+    /// Must stay longer than `RenderSession.volumeReadInterval` (0.2 s) plus a tick,
+    /// or the read-back lands before the echo expires and the slider jumps backwards.
     private static let volumeEchoSettle: TimeInterval = 0.3
 
     private var desiredOn: Bool
@@ -240,6 +250,8 @@ final class AppModel {
         }
         session = nil
         pausedSince = nil
+        pendingVolume = nil
+        pendingVolumeSetAt = nil
         snapshot = SessionSnapshot()
     }
 

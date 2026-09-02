@@ -82,7 +82,7 @@ struct PopoverView: View {
                     .font(.caption)
                 Slider(value: $model.outputVolume, in: 0...1)
                     .disabled(!availability.enabled)
-                Text(volumePercent(model.outputVolume))
+                Text(model.outputVolumeReading)
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)

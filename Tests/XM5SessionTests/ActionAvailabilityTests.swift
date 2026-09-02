@@ -30,7 +30,7 @@ final class ActionAvailabilityTests: XCTestCase {
         let s = snapshot { $0.engineRunning = false; $0.tracking = .removed }
         let result = reconnectAvailability(for: s)
         XCTAssertFalse(result.enabled)
-        XCTAssertEqual(result.reason, "Turn spatial audio on first")
+        XCTAssertEqual(result.reason, "Spatial audio is not running")
     }
 
     func testCalibrateNeedsTheSensor() {
@@ -83,7 +83,7 @@ final class VolumeAvailabilityTests: XCTestCase {
     func testTheSliderIsRefusedWithNoEngine() {
         let result = volumeAvailability(for: snapshot { $0.engineRunning = false })
         XCTAssertFalse(result.enabled)
-        XCTAssertEqual(result.reason, "Turn spatial audio on first")
+        XCTAssertEqual(result.reason, "Spatial audio is not running")
     }
 
     func testTheSliderIsRefusedOnADeviceWithNoVolumeControl() {

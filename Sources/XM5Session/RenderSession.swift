@@ -134,6 +134,9 @@ public final class RenderSession {
     private var lastVolumeRead = Date.distantPast
     private var lastOutputVolume: Double?
     private var lastSystemVolume: Double?
+    /// Coupled to `AppModel.volumeEchoSettle` (0.3 s), which must stay longer than one
+    /// read period plus a tick or the slider snaps back to a pre-write value when the
+    /// finger lifts. Raising this without raising that breaks the slider silently.
     private static let volumeReadInterval: TimeInterval = 0.2
     /// `lazy` because `defaultRoutingMarkerURL()` creates the Application Support
     /// directory as a side effect of answering. A stored-property default would run
