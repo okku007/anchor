@@ -85,17 +85,4 @@ final class LegacyNameTests: XCTestCase {
         XCTAssertEqual(anchor.acquire(name: "Anchor"),
                        .heldBy(LockHolder(name: "the old app", pid: getpid())))
     }
-
-    func testCopiesPreferencesWithoutOverwritingNewerOnes() throws {
-        let suite = "anchor-tests-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set("light", forKey: "appearance")
-
-        carryOverLegacyPreferences(["appearance": "dark", "spatialAudioOn": true],
-                                   into: defaults)
-
-        XCTAssertEqual(defaults.string(forKey: "appearance"), "light")
-        XCTAssertTrue(defaults.bool(forKey: "spatialAudioOn"))
-    }
 }

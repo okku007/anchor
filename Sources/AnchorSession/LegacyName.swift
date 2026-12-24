@@ -27,14 +27,3 @@ public func carryOverLegacyFiles(
         try? files.removeItem(at: old)
     }
 }
-
-/// The theme, the switch and the window position, which macOS files under the bundle ID.
-public func carryOverLegacyPreferences(
-    _ legacy: [String: Any]? = UserDefaults.standard
-        .persistentDomain(forName: "dev.slothiesmooth.xm5"),
-    into defaults: UserDefaults = .standard
-) {
-    for (key, value) in legacy ?? [:] where defaults.object(forKey: key) == nil {
-        defaults.set(value, forKey: key)
-    }
-}
