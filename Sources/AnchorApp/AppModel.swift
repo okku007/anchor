@@ -20,10 +20,9 @@ final class AppModel {
     /// One per process, because the instance lock allows exactly one anyway and the
     /// terminate handler has to reach the same object the scenes are drawing.
     ///
-    /// Old settings come over first: `init` reads the preferences and takes the lock.
+    /// Old files come over first, because `init` takes the lock.
     static let shared: AppModel = {
         carryOverLegacyFiles()
-        carryOverLegacyPreferences()
         return AppModel()
     }()
 
