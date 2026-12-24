@@ -128,7 +128,7 @@ def centre(text, font, y, fill):
     width = draw.textbbox((0, 0), text, font=font)[2]
     draw.text(((W - width) // 2, y), text, font=font, fill=fill)
 
-centre("xm5-head-tracking", title, 810, SAGE)
+centre("anchor", title, 810, SAGE)
 centre("head-tracked spatial audio for the WF-1000XM5", sub, 990, MUTED)
 canvas.convert("RGB").save(f"{logo}/banner.png", optimize=True)
 PY

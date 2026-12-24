@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a SADIE II SOFA file into the flat .hrir table XM5Render loads.
+"""Convert a SADIE II SOFA file into the flat .hrir table AnchorRender loads.
 
 Dev-time only. Never ships, never runs at runtime. Everything expensive or
 fiddly happens here so the audio thread does integer indexing, four scaled
@@ -27,7 +27,7 @@ Usage:
         --input ~/Downloads/D1_HRIR_SOFA/D1_48K_24bit_256tap_FIR_SOFA.sofa \
         --sha256 9af7cb19531e52fb7ae8ec92621e6ab62b1d5fe584b3742be36699a0ddb0ccd4 \
         --subject SADIE-II-D1 \
-        --output Sources/XM5Render/Resources/sadie-D1-44100.hrir
+        --output Sources/AnchorRender/Resources/sadie-D1-44100.hrir
 """
 
 import argparse
@@ -99,7 +99,7 @@ def load_sofa(path: str):
 def unit_vectors(positions: np.ndarray) -> np.ndarray:
     """SOFA spherical (azimuth, elevation, radius) in degrees to x-forward,
     y-left, z-up unit vectors. SOFA azimuth is counter-clockwise from front,
-    which is the same convention XM5Render uses, so no sign flip belongs here.
+    which is the same convention AnchorRender uses, so no sign flip belongs here.
     A flipped convention would still produce a loadable table, so it is caught
     by BundledTableTests instead: at azimuth 90 the LEFT ear must be louder."""
     az = np.radians(positions[:, 0])

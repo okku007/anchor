@@ -63,8 +63,9 @@ PLIST
 
 # SwiftPM puts each target's resources in a sibling .bundle beside the executable, and
 # Bundle.module resolves them through the main bundle's resource path. Copying only the
-# binary produces an app that launches and then cannot find the HRIR table.
-for bundle in "$(dirname "$EXECUTABLE")"/*.bundle; do
+# binary produces an app that launches and then cannot find the HRIR table. Only this
+# package's own: a build folder from before the rename still has the old bundles in it.
+for bundle in "$(dirname "$EXECUTABLE")"/anchor_*.bundle; do
     [ -e "$bundle" ] || continue
     cp -R "$bundle" "$APP/Contents/Resources/"
 done

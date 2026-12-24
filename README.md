@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo/banner.png" alt="xm5-head-tracking" width="640">
+  <img src="assets/logo/banner.png" alt="Anchor" width="640">
 </p>
 
-# xm5-head-tracking-macos
+# Anchor
 
 Head-tracked spatial audio on macOS for the Sony WF-1000XM5, using the earbuds'
 own head-tracking sensor.
@@ -27,8 +27,8 @@ hardware. The command-line tool remains, as the verification harness.
 ## Install
 
 ```bash
-git clone https://github.com/okku007/xm5-head-tracking-macos.git
-cd xm5-head-tracking-macos
+git clone https://github.com/okku007/anchor.git
+cd anchor
 ./scripts/setup.sh
 ```
 
@@ -54,8 +54,8 @@ It renders through the SADIE II D1 measurements at 44.1 kHz, the same as the CLI
 
 ```bash
 swift build -c release
-swift run -c release xm5-latency devices    # check your audio devices
-swift run -c release xm5-latency render     # start rendering
+swift run -c release anchor devices    # check your audio devices
+swift run -c release anchor render     # start rendering
 ```
 
 Set your system output to **BlackHole 2ch** and play something. Release builds

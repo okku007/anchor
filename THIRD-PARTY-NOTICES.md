@@ -2,7 +2,7 @@
 
 ## SADIE II Database
 
-`Sources/XM5Render/Resources/sadie-D1-44100.hrir` is derived from the SADIE II
+`Sources/AnchorRender/Resources/sadie-D1-44100.hrir` is derived from the SADIE II
 binaural measurement database (Spatial Audio for Domestic Interactive
 Entertainment), AudioLab, Department of Electronic Engineering, University of
 York, United Kingdom.
@@ -43,20 +43,20 @@ its digest. The changes are:
 2. Resampled from 48 000 Hz to 44 100 Hz by the exact rational ratio 147/160.
 3. Truncated to 240 taps per ear.
 4. Converted to 32-bit float and flattened into the repository's own `.hrir`
-   container, described in `Sources/XM5Render/HRIRTableFormat.swift`.
+   container, described in `Sources/AnchorRender/HRIRTableFormat.swift`.
 
 No claim is made that the converted table preserves the measurement accuracy of
 the original database.
 
 ## JetBrains Mono
 
-`Sources/XM5App/Resources/Fonts/JetBrainsMono-{Regular,Medium,SemiBold,Bold}.ttf` are
+`Sources/AnchorApp/Resources/Fonts/JetBrainsMono-{Regular,Medium,SemiBold,Bold}.ttf` are
 JetBrains Mono, used for the app's numeric readouts and panel labels.
 
 | | |
 |---|---|
 | Upstream | https://github.com/JetBrains/JetBrainsMono |
 | Licence | SIL Open Font License 1.1 |
-| Licence text | `Sources/XM5App/Resources/Fonts/OFL.txt`, shipped inside the app bundle |
+| Licence text | `Sources/AnchorApp/Resources/Fonts/OFL.txt`, shipped inside the app bundle |
 
 Four faces of the family are bundled rather than all 32; the rest are not used.
