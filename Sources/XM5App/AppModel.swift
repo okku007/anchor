@@ -33,9 +33,19 @@ final class AppModel {
 
     /// Persisted, because a switch you must re-flip after every bud reconnect is one
     /// you stop using. See the 11 Aug design note.
+    ///
+    /// Written through a computed property so the app can put the switch back without
+    /// persisting the refusal or re-entering `tick()`.
     var spatialAudioOn: Bool {
-        didSet {
-            UserDefaults.standard.set(spatialAudioOn, forKey: Self.switchKey)
+        get { desiredOn }
+        set {
+            desiredOn = newValue
+            UserDefaults.standard.set(newValue, forKey: Self.switchKey)
+            // The retry interval throttles the background loop, which would otherwise
+            // enumerate every audio device on the machine twice a second. A person
+            // flipping the switch is not that loop, and waiting up to two seconds to be
+            // told the devices are taken reads as the app ignoring the click.
+            if newValue { lastAttempt = .distantPast }
             // Act now rather than up to a second from now: this is the one piece of
             // state the user changes by hand and expects to hear immediately.
             tick()
@@ -46,6 +56,24 @@ final class AppModel {
     /// must re-make every launch is one you stop making.
     var appearance: Appearance {
         didSet { UserDefaults.standard.set(appearance.stored, forKey: Self.appearanceKey) }
+    }
+
+    /// Not persisted. The buds keep their own volume across connections; storing a
+    /// copy would duplicate the very state whose staleness caused this feature.
+    var outputVolume: Double {
+        get { pendingVolume ?? snapshot.outputVolume ?? 0 }
+        set {
+            pendingVolume = newValue
+            pendingVolumeSetAt = Date()
+            session?.setOutputVolume(newValue)
+        }
+    }
+
+    /// The same value as `outputVolume`, but honest about not having one. The slider
+    /// needs a Double and falls back to 0; a reading that says "0%" when the buds are
+    /// at full is a different thing from one that says it does not know.
+    var outputVolumeReading: String {
+        (pendingVolume ?? snapshot.outputVolume).map(volumePercent) ?? "—"
     }
 
     /// What macOS is doing right now, watched rather than sampled once, so `system`
@@ -61,22 +89,33 @@ final class AppModel {
     private static let switchKey = "spatialAudioOn"
     private static let appearanceKey = "appearance"
     private static let logLimit = 200
+    /// Long enough for a write to reach the buds and come back on a later tick.
+    ///
+    /// Must stay longer than `RenderSession.volumeReadInterval` (0.2 s) plus a tick,
+    /// or the read-back lands before the echo expires and the slider jumps backwards.
+    private static let volumeEchoSettle: TimeInterval = 0.3
 
+    private var desiredOn: Bool
     private var session: RenderSession?
     private var timer: Timer?
     private var visibleSurfaces = 0
     private var lastAttempt = Date.distantPast
     private var pausedSince: Date?
+    /// The slider's value while the finger is down. The throttled write and the
+    /// tick's read-back disagree mid-drag, and letting the snapshot win makes the
+    /// slider jump backwards under the finger.
+    private var pendingVolume: Double?
+    private var pendingVolumeSetAt: Date?
     private let lock = InstanceLock()
     private let hotkey = GlobalHotkey()
     private var systemAppearance: NSKeyValueObservation?
 
     init() {
-        spatialAudioOn = UserDefaults.standard.bool(forKey: Self.switchKey)
+        desiredOn = UserDefaults.standard.bool(forKey: Self.switchKey)
         appearance = Appearance(stored: UserDefaults.standard.string(forKey: Self.appearanceKey))
         if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
             startupProblem = .fault(refusal)
-            spatialAudioOn = false
+            desiredOn = false
         }
         rescheduleTimer()
 
@@ -152,6 +191,13 @@ final class AppModel {
             }
         }
 
+        // Hand the slider back to the device once the write has had time to land.
+        if let setAt = pendingVolumeSetAt,
+           Date().timeIntervalSince(setAt) > Self.volumeEchoSettle {
+            pendingVolume = nil
+            pendingVolumeSetAt = nil
+        }
+
         engaged = session != nil
         rescheduleTimer()
     }
@@ -160,6 +206,20 @@ final class AppModel {
 
     private func construct() {
         lastAttempt = Date()
+
+        // Re-checked rather than trusted from launch: the switch can be turned on at any
+        // time, including after the CLI took the devices, and nothing else stops two
+        // front-ends rendering at once. Idempotent, so holding it already costs nothing.
+        if let refusal = lockRefusal(lock.acquire(name: "the menu-bar app")) {
+            startupProblem = .fault(refusal)
+            // Put the switch back. One that reads on while nothing is happening is a
+            // lie, and the refusal is easy to miss if the control still looks engaged.
+            // Not persisted: the user's real preference outlives whatever else happens
+            // to hold the devices right now.
+            desiredOn = false
+            return
+        }
+
         do {
             let session = try RenderSession(bufferFrames: 256,
                                             sampleRate: 44100,
@@ -190,6 +250,8 @@ final class AppModel {
         }
         session = nil
         pausedSince = nil
+        pendingVolume = nil
+        pendingVolumeSetAt = nil
         snapshot = SessionSnapshot()
     }
 

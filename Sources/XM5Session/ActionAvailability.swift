@@ -17,7 +17,7 @@ public struct Availability: Equatable, Sendable {
 /// working session.
 public func reconnectAvailability(for snapshot: SessionSnapshot) -> Availability {
     guard snapshot.engineRunning else {
-        return Availability(enabled: false, reason: "Turn spatial audio on first")
+        return Availability(enabled: false, reason: "Spatial audio is not running")
     }
     switch snapshot.tracking {
     case .removed, .searching:
@@ -39,4 +39,17 @@ public func calibrateAvailability(for snapshot: SessionSnapshot) -> Availability
     case .removed, .searching:
         return Availability(enabled: false, reason: "Calibration needs the head tracker")
     }
+}
+
+/// The slider writes the buds' own hardware volume, so it needs both a running
+/// engine and a device that exposes a control. Multipoint and HFP both land in the
+/// second refusal.
+public func volumeAvailability(for snapshot: SessionSnapshot) -> Availability {
+    guard snapshot.engineRunning else {
+        return Availability(enabled: false, reason: "Spatial audio is not running")
+    }
+    guard snapshot.outputVolume != nil else {
+        return Availability(enabled: false, reason: "This output has no volume control")
+    }
+    return Availability(enabled: true, reason: nil)
 }

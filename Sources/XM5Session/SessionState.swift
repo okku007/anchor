@@ -49,6 +49,12 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var calibrationLabel: String = "none"
     public var calibratingSecondsRemaining: Double? = nil
 
+    /// The buds' own hardware volume, and BlackHole's — the two gain stages in
+    /// series between an app and the ears. Nil for either means no session, or a
+    /// device with no volume control, which is a normal state rather than an error.
+    public var outputVolume: Double? = nil
+    public var systemVolume: Double? = nil
+
     public init() {}
 }
 

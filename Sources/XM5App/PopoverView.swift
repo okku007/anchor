@@ -20,6 +20,8 @@ struct PopoverView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            volume
+
             Divider()
 
             LabeledAction(title: "Recenter", shortcut: "⌥⌘R",
@@ -68,6 +70,41 @@ struct PopoverView: View {
                       engaged: model.engaged,
                       problem: model.startupProblem,
                       snapshot: model.snapshot)
+    }
+
+    /// The buds' own volume, which is the ceiling BlackHole's slider cannot lift.
+    private var volume: some View {
+        let availability = volumeAvailability(for: model.snapshot)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "speaker.wave.2.fill")
+                    .foregroundStyle(.secondary)
+                    .font(.caption)
+                Slider(value: $model.outputVolume, in: 0...1)
+                    .disabled(!availability.enabled)
+                Text(model.outputVolumeReading)
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .trailing)
+            }
+
+            // One or the other, never both: a refusal and an explanation of a
+            // working control would contradict each other.
+            if !availability.enabled, let reason = availability.reason {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            } else if let system = model.snapshot.systemVolume, system < 0.99 {
+                // The one state this control cannot otherwise account for: full
+                // slider, quiet audio, because the other gain stage is turned down.
+                Text("System volume is at \(volumePercent(system)) — the keys move "
+                     + "that, this slider moves the buds.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 

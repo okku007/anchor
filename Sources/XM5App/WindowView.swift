@@ -93,6 +93,12 @@ struct WindowView: View {
                     ? "—" : model.snapshot.inputName)
             Readout(label: "output", value: model.snapshot.outputName.isEmpty
                     ? "—" : model.snapshot.outputName)
+            // Both stages, because only seeing one of them is what made the ceiling
+            // invisible in the first place.
+            Readout(label: "volume",
+                    value: model.snapshot.outputVolume.map(volumePercent) ?? "—")
+            Readout(label: "system volume",
+                    value: model.snapshot.systemVolume.map(volumePercent) ?? "—")
             // A fault is a sentence and wraps; every other state is a reading. Shown
             // one way or the other and never both, so the panel cannot contradict
             // itself about what is going on.

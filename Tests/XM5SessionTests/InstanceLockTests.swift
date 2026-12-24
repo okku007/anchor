@@ -45,6 +45,29 @@ final class InstanceLockTests: XCTestCase {
         XCTAssertEqual(second.acquire(name: "the render command"), .acquired)
     }
 
+    /// The app re-checks the lock every time it builds a session, because the switch can
+    /// be turned on long after launch. Asking the same lock twice must not make it refuse
+    /// itself - flock contends per open file description, so a naive re-open would.
+    func testAskingTheSameLockTwiceIsNotSelfContention() {
+        let lock = InstanceLock(url: temporaryURL())
+        defer { lock.release() }
+        XCTAssertEqual(lock.acquire(name: "the menu-bar app"), .acquired)
+        XCTAssertEqual(lock.acquire(name: "the menu-bar app"), .acquired)
+    }
+
+    /// Releasing has to actually let go, or the re-check would report a stale hold.
+    func testReleasingAfterHoldingLetsAnotherLockIn() {
+        let url = temporaryURL()
+        let first = InstanceLock(url: url)
+        XCTAssertEqual(first.acquire(name: "the menu-bar app"), .acquired)
+        XCTAssertEqual(first.acquire(name: "the menu-bar app"), .acquired)
+        first.release()
+
+        let second = InstanceLock(url: url)
+        defer { second.release() }
+        XCTAssertEqual(second.acquire(name: "the render command"), .acquired)
+    }
+
     func testRefusalNamesWhatToQuit() {
         let holder = LockHolder(name: "the menu-bar app", pid: 4242)
         XCTAssertEqual(lockRefusal(.heldBy(holder)),
