@@ -21,22 +21,24 @@ if ! system_profiler SPAudioDataType 2>/dev/null | grep -qi blackhole; then
 fi
 
 swift build -c release
-./scripts/bundle-app.sh .build/release/XM5App XM5HeadTracking dev.slothiesmooth.xm5 true
+./scripts/bundle-app.sh .build/release/AnchorApp Anchor dev.slothiesmooth.anchor true
 
 # Asked to quit rather than killed: a running copy holds the system output, and only a
 # clean shutdown gives it back. Killing it here would leave the user in silence with a
-# new build sitting in /Applications.
-if pgrep -x XM5HeadTracking >/dev/null; then
+# new build sitting in /Applications. XM5HeadTracking is what Anchor used to be called.
+for name in Anchor XM5HeadTracking; do
+    pgrep -x "$name" >/dev/null || continue
     echo "Quitting the running copy first..."
-    osascript -e 'tell application "XM5HeadTracking" to quit' >/dev/null 2>&1 || true
+    osascript -e "tell application \"$name\" to quit" >/dev/null 2>&1 || true
     for _ in $(seq 1 20); do
-        pgrep -x XM5HeadTracking >/dev/null || break
+        pgrep -x "$name" >/dev/null || break
         sleep 0.25
     done
-fi
+done
 
+rm -rf /Applications/Anchor.app
+cp -R build/Anchor.app /Applications/
 rm -rf /Applications/XM5HeadTracking.app
-cp -R build/XM5HeadTracking.app /Applications/
-open /Applications/XM5HeadTracking.app
+open /Applications/Anchor.app
 
 echo "Installed. The icon is in your menu bar."

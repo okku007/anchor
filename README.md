@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo/banner.png" alt="xm5-head-tracking" width="640">
+  <img src="assets/logo/banner.png" alt="Anchor" width="640">
 </p>
 
-# xm5-head-tracking-macos
+# Anchor
 
 Head-tracked spatial audio on macOS for the Sony WF-1000XM5, using the earbuds'
 own head-tracking sensor.
@@ -27,8 +27,8 @@ hardware. The command-line tool remains, as the verification harness.
 ## Install
 
 ```bash
-git clone https://github.com/okku007/xm5-head-tracking-macos.git
-cd xm5-head-tracking-macos
+git clone https://github.com/okku007/anchor.git
+cd anchor
 ./scripts/setup.sh
 ```
 
