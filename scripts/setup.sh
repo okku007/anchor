@@ -21,7 +21,7 @@ if ! system_profiler SPAudioDataType 2>/dev/null | grep -qi blackhole; then
 fi
 
 swift build -c release
-./scripts/bundle-app.sh .build/release/AnchorApp Anchor dev.slothiesmooth.anchor true
+./scripts/bundle-app.sh .build/release/AnchorApp Anchor dev.moksh.anchor true
 
 # Asked to quit rather than killed: a running copy holds the system output, and only a
 # clean shutdown gives it back. Killing it here would leave the user in silence with a
