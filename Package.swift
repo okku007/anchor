@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "xm5-latency",
+    name: "anchor",
     platforms: [.macOS(.v14)],
     targets: [
         .target(
@@ -10,46 +10,46 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
-            name: "XM5Render",
+            name: "AnchorRender",
             dependencies: ["RTPrimitives"],
             resources: [.copy("Resources")]
         ),
         .target(
-            name: "XM5Tracking",
-            dependencies: ["XM5Render"]
+            name: "AnchorTracking",
+            dependencies: ["AnchorRender"]
         ),
         .target(
-            name: "XM5Session",
-            dependencies: ["XM5Latency", "XM5Render", "XM5Tracking"]
+            name: "AnchorSession",
+            dependencies: ["AnchorLatency", "AnchorRender", "AnchorTracking"]
         ),
         .target(
-            name: "XM5Latency",
-            dependencies: ["RTPrimitives", "XM5Render"]
+            name: "AnchorLatency",
+            dependencies: ["RTPrimitives", "AnchorRender"]
         ),
         .executableTarget(
-            name: "xm5-latency",
-            dependencies: ["XM5Latency", "XM5Render", "XM5Tracking", "XM5Session", "RTPrimitives"]
+            name: "anchor",
+            dependencies: ["AnchorLatency", "AnchorRender", "AnchorTracking", "AnchorSession", "RTPrimitives"]
         ),
         .executableTarget(
-            name: "XM5App",
-            dependencies: ["XM5Session", "XM5Latency", "XM5Render", "XM5Tracking"],
+            name: "AnchorApp",
+            dependencies: ["AnchorSession", "AnchorLatency", "AnchorRender", "AnchorTracking"],
             resources: [.copy("Resources")]
         ),
         .testTarget(
-            name: "XM5LatencyTests",
-            dependencies: ["XM5Latency", "XM5Render", "RTPrimitives"]
+            name: "AnchorLatencyTests",
+            dependencies: ["AnchorLatency", "AnchorRender", "RTPrimitives"]
         ),
         .testTarget(
-            name: "XM5RenderTests",
-            dependencies: ["XM5Render", "RTPrimitives"]
+            name: "AnchorRenderTests",
+            dependencies: ["AnchorRender", "RTPrimitives"]
         ),
         .testTarget(
-            name: "XM5TrackingTests",
-            dependencies: ["XM5Tracking", "XM5Render"]
+            name: "AnchorTrackingTests",
+            dependencies: ["AnchorTracking", "AnchorRender"]
         ),
         .testTarget(
-            name: "XM5SessionTests",
-            dependencies: ["XM5Session", "XM5Latency", "XM5Render", "XM5Tracking"]
+            name: "AnchorSessionTests",
+            dependencies: ["AnchorSession", "AnchorLatency", "AnchorRender", "AnchorTracking"]
         ),
     ]
 )

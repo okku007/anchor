@@ -54,8 +54,8 @@ It renders through the SADIE II D1 measurements at 44.1 kHz, the same as the CLI
 
 ```bash
 swift build -c release
-swift run -c release xm5-latency devices    # check your audio devices
-swift run -c release xm5-latency render     # start rendering
+swift run -c release anchor devices    # check your audio devices
+swift run -c release anchor render     # start rendering
 ```
 
 Set your system output to **BlackHole 2ch** and play something. Release builds
